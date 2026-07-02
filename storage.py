@@ -1,5 +1,6 @@
 from typing import Dict, List, Optional
 from collections import deque
+import os
 import random
 from models import ServiceConfig, ServiceMode, SequenceConfig, LogEntry, PendingRequest
 
@@ -40,9 +41,26 @@ class InMemoryStorage:
 
         # Counters for generating IDs
         self.payment_id_counter = 1809
-        self.qr_payment_id_counter = 5001
         self.fiscal_doc_counter = 1
         self.kds_ticket_counter = 1
+
+        # --- QR payment (async YooKassa-style) state ---
+        # In-memory only, no DB. Records are dicts keyed by payment/refund UUID and
+        # auto-purged after a short TTL (see mocks.py).
+        self.qr_payments: Dict[str, dict] = {}
+        self.qr_refunds: Dict[str, dict] = {}
+
+        # QR config — all have safe in-code defaults; NO new Railway env vars required.
+        # Env vars, if set, only override the defaults.
+        self.qr_api_key: str = os.getenv("QR_API_KEY", "test-secret")
+        self.qr_require_auth: bool = os.getenv("QR_REQUIRE_AUTH", "true").lower() != "false"
+        self.qr_confirmation_timeout: int = int(os.getenv("QR_CONFIRMATION_TIMEOUT", "20"))
+        # Kiosk callback targets (both ngrok + hetzner); set at runtime via Telegram.
+        self.kiosk_callback_urls: List[str] = [
+            u.strip() for u in os.getenv("KIOSK_CALLBACK_URLS", "").split(",") if u.strip()
+        ]
+        # Bot username for the Telegram deep link — derived at runtime from get_me().
+        self.bot_username: Optional[str] = None
 
     def get_config(self, service: str) -> ServiceConfig:
         return self.configs.get(service)
@@ -81,10 +99,6 @@ class InMemoryStorage:
     def get_next_payment_id(self) -> int:
         self.payment_id_counter += 1
         return self.payment_id_counter
-
-    def get_next_qr_payment_id(self) -> int:
-        self.qr_payment_id_counter += 1
-        return self.qr_payment_id_counter
 
     def get_next_fiscal_doc_number(self) -> str:
         doc_num = f"FD-TEST-{self.fiscal_doc_counter:04d}"

@@ -4,7 +4,8 @@ Unified mock service for Payment Edge, Fiscal Edge, and KDS (Kitchen Display Sys
 
 ## Features
 
-- ✅ Single FastAPI service for all three mock endpoints
+- ✅ Single FastAPI service for all mock endpoints (Payment, Fiscal, KDS, Printer)
+- 📲 **Async QR payment** mock (YooKassa-style SBP-QR) — see **[QRREADME.md](QRREADME.md)**
 - 🤖 Telegram bot for configuration and monitoring
 - 🔄 Multiple operation modes: AUTO_SUCCESS, AUTO_FAILURE, MANUAL, SEQUENCE
 - 📊 Real-time logging and monitoring
@@ -117,6 +118,20 @@ Content-Type: application/json
 }
 ```
 
+### QR Payment Mock (async, YooKassa-style SBP-QR)
+
+Stateful QR flow: create → `pending` + QR → approve/decline in Telegram (or auto) →
+poll and/or callback. Requires `X-Api-Key: test-secret`.
+
+```http
+POST /mocks/QRFirtsProvider/payments        # create, returns pending + QR deep link
+GET  /mocks/QRFirtsProvider/payments/{id}    # poll status
+POST /mocks/QRFirtsProvider/refunds          # refund a succeeded payment
+```
+
+📖 **Full kiosk integration guide: [QRREADME.md](QRREADME.md)** ·
+design spec: [docs/QR_PAYMENT_SPEC.md](docs/QR_PAYMENT_SPEC.md)
+
 ### Configuration
 ```http
 GET /mocks/config
@@ -134,6 +149,9 @@ GET /mocks/logs?limit=100
 - `/status_detailed` - Detailed status with sequence information
 - `/config` - Configure individual service
 - `/config_all` - Configure all services at once
+- `/delay` - Set response delay for services
+- `/qr_timeout` - Set QR confirmation timeout (10/20/30/60s)
+- `/callbacks` - View/set/clear kiosk callback URLs (QR)
 - `/logs [N]` - Show last N logs (default 10, max 50)
 - `/help` - Show help message
 
@@ -197,6 +215,8 @@ The service will automatically use the `railway.json` configuration.
 ├── requirements.txt     # Python dependencies
 ├── railway.json         # Railway configuration
 ├── .env.example         # Environment template
+├── QRREADME.md          # QR payment kiosk integration guide
+├── docs/                # Specs (incl. QR_PAYMENT_SPEC.md)
 └── README.md           # This file
 ```
 

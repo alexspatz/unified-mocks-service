@@ -27,7 +27,14 @@ def is_admin(user_id: int) -> bool:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Start command handler"""
+    """Start command handler. Doubles as the QR deep-link approval screen:
+    scanning a QR opens `https://t.me/<bot>?start=<payment_id>`, which lands here
+    with the payment id as the deep-link payload."""
+    # Deep-link payload present -> QR payment approval flow.
+    if context.args:
+        await qr_deeplink_approve(update, context, context.args[0])
+        return
+
     if not is_admin(update.effective_user.id):
         await update.message.reply_text("⛔ Access denied")
         return
@@ -39,9 +46,119 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/status\\_detailed - Detailed status\n"
         "/config - Configure services\n"
         "/config\\_all - Configure all services\n"
+        "/delay - Response delay\n"
+        "/qr\\_timeout - QR confirmation timeout\n"
+        "/callbacks - Kiosk callback URLs\n"
         "/logs - View recent logs\n"
         "/help - Help",
         parse_mode="Markdown"
+    )
+
+
+async def qr_deeplink_approve(update: Update, context: ContextTypes.DEFAULT_TYPE, payment_id: str):
+    """Render the Approve/Decline screen for a pending QR payment (from a scanned QR)."""
+    rec = storage.qr_payments.get(payment_id)
+    if not rec:
+        await update.message.reply_text("⚠️ QR payment not found or expired.")
+        return
+    if rec["status"] != "pending":
+        await update.message.reply_text(f"ℹ️ Payment already *{rec['status']}*.", parse_mode="Markdown")
+        return
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Only admins can confirm payments.")
+        return
+
+    amount = rec["amount"]
+    order_line = f"\nOrder: `{rec['order_id']}`" if rec.get("order_id") else ""
+    keyboard = [[
+        InlineKeyboardButton("✅ Approve", callback_data=f"qrok_{payment_id}"),
+        InlineKeyboardButton("❌ Decline", callback_data=f"qrno_{payment_id}"),
+    ]]
+    await update.message.reply_text(
+        f"📲 *QR Payment*\n`{payment_id}`\n"
+        f"Sum: *{amount['value']} {amount['currency']}*{order_line}\n\n"
+        f"Approve or decline:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="Markdown",
+    )
+
+
+async def qr_confirm_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Handle the Approve/Decline tap from a QR deep-link screen."""
+    query = update.callback_query
+    await query.answer()
+
+    action, payment_id = query.data.split("_", 1)
+    rec = storage.qr_payments.get(payment_id)
+    if not rec or rec["status"] != "pending":
+        await query.edit_message_text("⚠️ Payment no longer pending.")
+        return
+
+    from mocks import resolve_qr_payment
+    if action == "qrok":
+        await resolve_qr_payment(payment_id, "succeeded")
+        await query.edit_message_text(f"✅ Approved payment\n`{payment_id}`", parse_mode="Markdown")
+    else:
+        await resolve_qr_payment(payment_id, "canceled", "general_decline")
+        await query.edit_message_text(f"❌ Declined payment\n`{payment_id}`", parse_mode="Markdown")
+
+
+async def qr_timeout_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Configure the QR confirmation timeout (seconds)."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Access denied")
+        return
+    keyboard = [[
+        InlineKeyboardButton("10s", callback_data="qrtimeout_10"),
+        InlineKeyboardButton("20s", callback_data="qrtimeout_20"),
+        InlineKeyboardButton("30s", callback_data="qrtimeout_30"),
+        InlineKeyboardButton("60s", callback_data="qrtimeout_60"),
+    ]]
+    await update.message.reply_text(
+        f"⏳ *QR Confirmation Timeout*\n\n"
+        f"Current: *{storage.qr_confirmation_timeout}s*\n"
+        f"After this, an unconfirmed QR payment auto-declines "
+        f"(`expired_on_confirmation`).\n\nSelect:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="Markdown",
+    )
+
+
+async def qr_timeout_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Apply the selected QR confirmation timeout."""
+    query = update.callback_query
+    await query.answer()
+    seconds = int(query.data.replace("qrtimeout_", ""))
+    storage.qr_confirmation_timeout = seconds
+    await query.edit_message_text(
+        f"✅ QR confirmation timeout set to *{seconds}s*", parse_mode="Markdown"
+    )
+
+
+async def callbacks_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """View / replace / clear the kiosk callback URLs (ngrok + Hetzner)."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Access denied")
+        return
+
+    if context.args:
+        if context.args[0].lower() == "clear":
+            storage.kiosk_callback_urls = []
+            await update.message.reply_text("🗑 Kiosk callback URLs cleared (polling only).")
+            return
+        storage.kiosk_callback_urls = [u.strip() for u in context.args if u.strip()]
+        listed = "\n".join(f"  • {u}" for u in storage.kiosk_callback_urls)
+        await update.message.reply_text(f"✅ Kiosk callback URLs set:\n{listed}")
+        return
+
+    current = storage.kiosk_callback_urls
+    listed = "\n".join(f"  • `{u}`" for u in current) if current else "  _(none — polling only)_"
+    await update.message.reply_text(
+        f"🌐 *Kiosk Callback URLs*\n{listed}\n\n"
+        f"*Usage:*\n"
+        f"`/callbacks <url1> <url2>` — replace list\n"
+        f"`/callbacks clear` — remove all",
+        parse_mode="Markdown",
     )
 
 
@@ -98,7 +215,7 @@ async def config_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [
         [InlineKeyboardButton("💳 Payment", callback_data="service_payment")],
-        [InlineKeyboardButton("📲 QR First Provider", callback_data="service_qr_first_provider")],
+        [InlineKeyboardButton("📲 QR (async·SBP)", callback_data="service_qr_first_provider")],
         [InlineKeyboardButton("🧾 Fiscal", callback_data="service_fiscal")],
         [InlineKeyboardButton("🖨 Printer", callback_data="service_printer")],
         [InlineKeyboardButton("🍽 KDS", callback_data="service_kds")],
@@ -136,8 +253,19 @@ async def select_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
+    # QR is the odd one out: async, stateful, scan-to-confirm. Call it out clearly.
+    if service == "qr_first_provider":
+        header = (
+            "⚙️ *Configure QR (async · SBP)*\n"
+            "_Stateful QR payment. Manual = user scans QR → approves/declines in Telegram; "
+            "otherwise auto-resolves. Timeout auto-declines (see /qr\\_timeout)._\n\n"
+            "Select mode:"
+        )
+    else:
+        header = f"⚙️ *Configure {service.upper()}*\n\nSelect mode:"
+
     await query.edit_message_text(
-        f"⚙️ *Configure {service.upper()}*\n\nSelect mode:",
+        header,
         reply_markup=reply_markup,
         parse_mode="Markdown"
     )
@@ -302,8 +430,12 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/config - Configure individual service\n"
         "/config\\_all - Configure all services\n"
         "/delay - Set response delay for services\n"
+        "/qr\\_timeout - Set QR confirmation timeout\n"
+        "/callbacks - View/set kiosk callback URLs\n"
         "/logs \\[N\\] - Show last N logs (default 10, max 50)\n"
         "/help - This help message\n\n"
+        "*QR (async·SBP):* create → pending + Telegram-deep-link QR → user scans → "
+        "Approve/Decline in bot (Manual), or auto-resolve; poll + push callbacks.\n\n"
         "*Modes:*\n"
         "✅ AUTO\\_SUCCESS - Always return success\n"
         "❌ AUTO\\_FAILURE - Always return failure\n"
@@ -321,7 +453,7 @@ async def delay_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     keyboard = [
         [InlineKeyboardButton("💳 Payment", callback_data="delay_payment")],
-        [InlineKeyboardButton("📲 QR First Provider", callback_data="delay_qr_first_provider")],
+        [InlineKeyboardButton("📲 QR (async·SBP)", callback_data="delay_qr_first_provider")],
         [InlineKeyboardButton("🧾 Fiscal", callback_data="delay_fiscal")],
         [InlineKeyboardButton("🖨 Printer", callback_data="delay_printer")],
         [InlineKeyboardButton("🍽 KDS", callback_data="delay_kds")],
@@ -516,6 +648,12 @@ def create_bot_application() -> Application:
     application.add_handler(CallbackQueryHandler(delay_callback, pattern="^delay_"))
     application.add_handler(CallbackQueryHandler(setdelay_callback, pattern="^setdelay_"))
 
+    # QR async payment handlers
+    application.add_handler(CommandHandler("qr_timeout", qr_timeout_command))
+    application.add_handler(CommandHandler("callbacks", callbacks_command))
+    application.add_handler(CallbackQueryHandler(qr_confirm_callback, pattern="^qr(ok|no)_"))
+    application.add_handler(CallbackQueryHandler(qr_timeout_callback, pattern="^qrtimeout_"))
+
     # Manual response handler
     application.add_handler(CallbackQueryHandler(handle_manual_response, pattern="^manual_"))
 
@@ -544,6 +682,15 @@ async def start_bot():
     bot_application = create_bot_application()
     await bot_application.initialize()
     await bot_application.start()
+
+    # Derive the bot username for QR deep links (no env var needed).
+    try:
+        me = await bot_application.bot.get_me()
+        storage.bot_username = me.username
+        print(f"   Bot username: @{storage.bot_username}")
+    except Exception as e:
+        print(f"⚠️ Could not fetch bot username: {e}")
+
     await bot_application.updater.start_polling()
     print("✅ Telegram bot started successfully")
 

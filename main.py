@@ -1,7 +1,8 @@
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Header, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
-from typing import Union
+from typing import Union, Optional
 import uvicorn
 
 from models import (
@@ -11,10 +12,12 @@ from models import (
     ConfigUpdateRequest, LogEntry, ServiceConfig
 )
 from mocks import (
-    handle_payment_request, handle_qr_first_provider_request,
+    handle_payment_request,
+    handle_qr_create_payment, handle_qr_get_payment, handle_qr_create_refund, QRError,
     handle_fiscal_request, handle_kds_request,
     handle_new_fiscal_request, handle_printer_request, set_bot_application
 )
+from storage import storage
 from storage import storage
 from telegram_bot import start_bot, stop_bot, get_bot_application
 import asyncio
@@ -73,7 +76,7 @@ async def root():
         "version": "1.0.0",
         "endpoints": {
             "payment": "/mocks/payment",
-            "qr_first_provider": "/mocks/QRFirtsProvider",
+            "qr_payments": "/mocks/QRFirtsProvider/payments (async QR: create/poll/refund)",
             "fiscal": "/mocks/fiscal (old format)",
             "fiscal_receipt": "/mocks/fiscal_receipt (new format - tolerant)",
             "printer": "/mocks/printer",
@@ -105,21 +108,57 @@ async def payment_mock(request: PaymentRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-# QR First Provider Mock Endpoint
-@app.post("/mocks/QRFirtsProvider", response_model=PaymentResponse)
-async def qr_first_provider_mock(request: PaymentRequest):
-    """
-    QR First Provider Mock Endpoint
+# ============================================================================
+# QR Payment (async, YooKassa-style SBP QR) — see docs/QR_PAYMENT_SPEC.md
+# ============================================================================
 
-    Simulates a new QR-based payment method with configurable responses.
-    Behaves like the Payment Edge mock (success / failure / manual / sequence / delay),
-    controllable via Telegram and the /mocks/config endpoint.
-    """
+@app.exception_handler(QRError)
+async def qr_error_handler(request: Request, exc: QRError):
+    """Render QRError as a YooKassa-style {type, code, description} body."""
+    return JSONResponse(
+        status_code=exc.status_code,
+        content={"type": "error", "code": exc.code, "description": exc.description},
+    )
+
+
+def require_qr_auth(
+    x_api_key: Optional[str] = Header(None),
+    authorization: Optional[str] = Header(None),
+):
+    """Validate the shared test secret (X-Api-Key or Authorization: Bearer)."""
+    if not storage.qr_require_auth:
+        return
+    key = x_api_key
+    if not key and authorization and authorization.lower().startswith("bearer "):
+        key = authorization[7:].strip()
+    if key != storage.qr_api_key:
+        raise QRError(401, "unauthorized", "Invalid or missing X-Api-Key")
+
+
+@app.post("/mocks/QRFirtsProvider/payments")
+async def qr_create_payment(request: Request, _auth: None = Depends(require_qr_auth)):
+    """Create an async QR payment; returns `pending` + a Telegram deep-link QR."""
     try:
-        response = await handle_qr_first_provider_request(request)
-        return response
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        body = await request.json()
+    except Exception:
+        body = {}
+    return await handle_qr_create_payment(body)
+
+
+@app.get("/mocks/QRFirtsProvider/payments/{payment_id}")
+async def qr_get_payment(payment_id: str, _auth: None = Depends(require_qr_auth)):
+    """Poll a QR payment's current status."""
+    return await handle_qr_get_payment(payment_id)
+
+
+@app.post("/mocks/QRFirtsProvider/refunds")
+async def qr_create_refund(request: Request, _auth: None = Depends(require_qr_auth)):
+    """Full refund of a succeeded QR payment."""
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    return await handle_qr_create_refund(body)
 
 
 # Fiscal Mock Endpoint (old format)

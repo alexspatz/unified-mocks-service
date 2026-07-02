@@ -42,3 +42,6 @@ Thumbs.db
 
 # Logs
 *.log
+
+# Reference-only material (never committed/deployed; kept local for spec accuracy)
+reference/

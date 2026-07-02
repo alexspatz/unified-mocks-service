@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 import uuid
 import random
 import asyncio
@@ -138,90 +138,253 @@ async def handle_payment_request(request: PaymentRequest) -> PaymentResponse:
     return response
 
 
-async def handle_qr_first_provider_request(request: PaymentRequest) -> PaymentResponse:
-    config = storage.get_config("qr_first_provider")
+# ============================================================================
+# QR Payment (async, YooKassa-style SBP QR) — see docs/QR_PAYMENT_SPEC.md
+# ============================================================================
 
-    # Apply delay if configured
-    if config.delay_seconds > 0:
-        await asyncio.sleep(config.delay_seconds)
+class QRError(Exception):
+    """YooKassa-style error, converted to {type, code, description} in main.py."""
+    def __init__(self, status_code: int, code: str, description: str):
+        self.status_code = status_code
+        self.code = code
+        self.description = description
+        super().__init__(description)
 
-    # Determine response type based on mode
-    response_status = await determine_response("qr_first_provider", config, request.dict())
 
-    # Check for service unavailable
-    if response_status == ResponseStatus.UNAVAILABLE:
-        raise HTTPException(status_code=503, detail="Service Unavailable")
+def qr_response(rec: dict) -> dict:
+    """Build the YooKassa-shaped payment object from an internal record."""
+    out = {
+        "id": rec["id"],
+        "status": rec["status"],
+        "paid": rec["paid"],
+        "amount": rec["amount"],
+        "created_at": rec["created_at"],
+        "description": rec.get("description"),
+        "metadata": rec.get("metadata") or {},
+        "test": True,
+    }
+    if rec["status"] == "pending":
+        out["confirmation"] = {"type": "qr", "confirmation_data": rec["confirmation_data"]}
+        out["expires_at"] = rec["expires_at"]
+    elif rec["status"] == "succeeded":
+        out["captured_at"] = rec.get("captured_at")
+        out["refundable"] = True
+    elif rec["status"] == "canceled":
+        out["cancellation_details"] = rec.get("cancellation_details")
+        out["refundable"] = False
+    return out
 
-    should_succeed = response_status == ResponseStatus.SUCCESS
 
-    payment_id = storage.get_next_qr_payment_id()
-    session_id = generate_session_id(request.order_id)
+async def notify_kiosks(rec: dict, event: str):
+    """Best-effort push of a status notification to every configured kiosk URL."""
+    urls = list(storage.kiosk_callback_urls)
+    if not urls:
+        return
+    body = {"event": event, "type": "notification", "object": qr_response(rec)}
+    try:
+        import httpx
+    except Exception as e:  # pragma: no cover
+        print(f"⚠️ httpx unavailable, cannot push callback: {e}")
+        return
+    async with httpx.AsyncClient(timeout=3.0) as client:
+        for url in urls:
+            try:
+                await client.post(url, json=body)
+                print(f"📤 QR callback {event} -> {url}")
+            except Exception as e:
+                print(f"❌ QR callback to {url} failed: {e}")
+
+
+async def resolve_qr_payment(payment_id: str, status: str, reason: str = None):
+    """Terminal-transition a pending QR payment, then log + push callbacks.
+
+    No-op if the payment is missing or already terminal (idempotent), which lets the
+    manual-timeout task and a Telegram tap race harmlessly.
+    """
+    rec = storage.qr_payments.get(payment_id)
+    if not rec or rec["status"] != "pending":
+        return
+
     now = datetime.now(timezone.utc)
-    payment_date = now.isoformat()
-    completed_at = now.isoformat()
-
-    if should_succeed:
-        auth_code = str(random.randint(100000, 999999))
-        rrn = f"{random.randint(1, 999999):012d}"
-        response = PaymentResponse(
-            payment_id=payment_id,
-            order_id=request.order_id,
-            session_id=session_id,
-            status="SUCCESS",
-            auth_code=auth_code,
-            rrn=rrn,
-            transaction_id="0",
-            terminal_id="00092240",
-            merchant_id="11111111",
-            response_code="00",
-            response_message="ОДОБРЕНО",
-            amount=request.sum,
-            currency_code="643",
-            payment_date=payment_date,
-            completed_at=completed_at,
-            receipt_available=True,
-            field_90_raw=generate_field_90_raw(request.sum, "00", "ОДОБРЕНО", auth_code, rrn),
-            customer_receipt=generate_receipt_text(),
-            merchant_receipt=generate_receipt_text()
-        )
+    rec["status"] = status
+    if status == "succeeded":
+        rec["paid"] = True
+        rec["captured_at"] = now.isoformat()
+        event, log_status = "payment.succeeded", "SUCCESS"
     else:
-        response = PaymentResponse(
-            payment_id=payment_id,
-            order_id=request.order_id,
-            session_id=session_id,
-            status="DECLINED",
-            auth_code=None,
-            rrn=None,
-            transaction_id="0",
-            terminal_id="00092240",
-            merchant_id="0",
-            response_code="ER3",
-            response_message="ОПЕРАЦИЯ ПРЕРВАНА^TERMINATED.JPG~",
-            amount=request.sum,
-            currency_code="643",
-            payment_date=payment_date,
-            completed_at=completed_at,
-            receipt_available=False,
-            field_90_raw=generate_field_90_raw(request.sum, "ER3", "ОПЕРАЦИЯ ПРЕРВАНА^TERMINATED.JPG~"),
-            customer_receipt=None,
-            merchant_receipt=None
-        )
+        rec["cancellation_details"] = {"party": "yoo_kassa", "reason": reason or "general_decline"}
+        event, log_status = "payment.canceled", "FAILURE"
 
-    # Log the request
+    config = storage.get_config("qr_first_provider")
     log = LogEntry(
         timestamp=now.isoformat(),
         service="qr_first_provider",
-        request=request.dict(),
-        response=response.dict(),
+        request={"payment_id": payment_id, "order_id": rec.get("order_id")},
+        response=qr_response(rec),
         mode=config.mode.value,
-        status=response.status
+        status=log_status,
     )
     storage.add_log(log)
-
-    # Send instant notification
     await send_log_notification(log)
+    await notify_kiosks(rec, event)
 
-    return response
+
+async def _qr_resolve_after_create(payment_id: str):
+    """Drive the outcome per configured mode (async, non-blocking on create)."""
+    rec = storage.qr_payments.get(payment_id)
+    if not rec:
+        return
+    config = storage.get_config("qr_first_provider")
+    mode = config.mode
+
+    if mode == ServiceMode.AUTO_SUCCESS:
+        await resolve_qr_payment(payment_id, "succeeded")
+    elif mode == ServiceMode.AUTO_FAILURE:
+        await resolve_qr_payment(payment_id, "canceled", "general_decline")
+    elif mode == ServiceMode.SEQUENCE:
+        seq = storage.get_next_sequence_response("qr_first_provider")
+        if seq == "SUCCESS":
+            await resolve_qr_payment(payment_id, "succeeded")
+        else:
+            await resolve_qr_payment(payment_id, "canceled", "general_decline")
+    else:  # MANUAL — wait for a Telegram decision, else time out
+        await asyncio.sleep(storage.qr_confirmation_timeout)
+        await resolve_qr_payment(payment_id, "canceled", "expired_on_confirmation")
+
+
+async def _qr_purge_after(payment_id: str, ttl: int):
+    """In-memory retention: drop the record after its TTL (no DB)."""
+    await asyncio.sleep(ttl)
+    storage.qr_payments.pop(payment_id, None)
+
+
+async def handle_qr_create_payment(body: dict) -> dict:
+    """POST /mocks/QRFirtsProvider/payments — create an async QR payment (pending)."""
+    config = storage.get_config("qr_first_provider")
+
+    # Apply configured delay to the create response (like other mocks).
+    if config.delay_seconds > 0:
+        await asyncio.sleep(config.delay_seconds)
+
+    # Tolerant amount extraction — accept YooKassa `amount.value`, the kiosk's existing
+    # `sum` field, or a bare numeric `amount`. Never reject on a missing/odd amount
+    # (test mock): fall back to "0.00".
+    amount = body.get("amount") if isinstance(body.get("amount"), dict) else {}
+    value = amount.get("value")
+    if value is None:
+        if body.get("sum") is not None:
+            value = body.get("sum")
+        elif isinstance(body.get("amount"), (int, float)):
+            value = body.get("amount")
+        else:
+            value = "0.00"
+    currency = amount.get("currency", "RUB")
+
+    metadata = body.get("metadata") if isinstance(body.get("metadata"), dict) else {}
+    order_id = metadata.get("order_id") or body.get("order_id")
+    description = body.get("description")
+
+    payment_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    timeout = storage.qr_confirmation_timeout
+    expires_at = now + timedelta(seconds=timeout)
+
+    bot_username = storage.bot_username or "your_bot"
+    confirmation_data = f"https://t.me/{bot_username}?start={payment_id}"
+
+    rec = {
+        "id": payment_id,
+        "status": "pending",
+        "paid": False,
+        "amount": {"value": str(value), "currency": currency},
+        "order_id": order_id,
+        "description": description,
+        "metadata": metadata,
+        "confirmation_data": confirmation_data,
+        "created_at": now.isoformat(),
+        "expires_at": expires_at.isoformat(),
+        "captured_at": None,
+        "cancellation_details": None,
+        "refunds": [],
+    }
+    storage.qr_payments[payment_id] = rec
+
+    # Log creation (no Telegram spam — the meaningful notification is at resolution).
+    storage.add_log(LogEntry(
+        timestamp=now.isoformat(),
+        service="qr_first_provider",
+        request=body,
+        response=qr_response(rec),
+        mode=config.mode.value,
+        status="pending",
+    ))
+
+    # Kick off async resolution + TTL purge.
+    ttl = max(60, timeout + 40)
+    asyncio.create_task(_qr_resolve_after_create(payment_id))
+    asyncio.create_task(_qr_purge_after(payment_id, ttl))
+
+    return qr_response(rec)
+
+
+async def handle_qr_get_payment(payment_id: str) -> dict:
+    """GET /mocks/QRFirtsProvider/payments/{id} — poll current status."""
+    rec = storage.qr_payments.get(payment_id)
+    if not rec:
+        raise QRError(404, "not_found", "Payment not found")
+    return qr_response(rec)
+
+
+async def handle_qr_create_refund(body: dict) -> dict:
+    """POST /mocks/QRFirtsProvider/refunds — full refund of a succeeded payment."""
+    payment_id = body.get("payment_id")
+    if not payment_id:
+        raise QRError(400, "invalid_request", "payment_id is required")
+
+    rec = storage.qr_payments.get(payment_id)
+    if not rec:
+        raise QRError(404, "not_found", "Payment not found")
+    if rec["status"] != "succeeded":
+        raise QRError(400, "invalid_request", "Only succeeded payments can be refunded")
+
+    # Amount is optional — default to the payment's full amount. Tolerant: an odd/
+    # unparseable value falls back to the full amount rather than erroring.
+    req_amount = body.get("amount") if isinstance(body.get("amount"), dict) else {}
+    value = req_amount.get("value", rec["amount"]["value"])
+    currency = req_amount.get("currency", rec["amount"]["currency"])
+    try:
+        if float(value) > float(rec["amount"]["value"]):
+            raise QRError(400, "invalid_request", "Refund amount exceeds payment amount")
+    except (TypeError, ValueError):
+        value = rec["amount"]["value"]
+
+    refund_id = str(uuid.uuid4())
+    now = datetime.now(timezone.utc)
+    refund = {
+        "id": refund_id,
+        "status": "succeeded",
+        "payment_id": payment_id,
+        "amount": {"value": str(value), "currency": currency},
+        "created_at": now.isoformat(),
+        "test": True,
+    }
+    storage.qr_refunds[refund_id] = refund
+    rec["refunds"].append(refund_id)
+
+    config = storage.get_config("qr_first_provider")
+    log = LogEntry(
+        timestamp=now.isoformat(),
+        service="qr_first_provider",
+        request=body,
+        response=refund,
+        mode=config.mode.value,
+        status="SUCCESS",
+    )
+    storage.add_log(log)
+    await send_log_notification(log)
+    await notify_kiosks(rec, "refund.succeeded")
+
+    return refund
 
 
 async def handle_fiscal_request(request: FiscalRequest) -> Union[FiscalSuccessResponse, FiscalFailureResponse]:
