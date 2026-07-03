@@ -14,9 +14,14 @@ class InMemoryStorage:
                 default_response="SUCCESS"
             ),
             "qr_first_provider": ServiceConfig(
-                mode=ServiceMode.AUTO_SUCCESS,
+                # Mode + delay are env-backed so they survive Railway restarts.
+                # QR_MODE: AUTO_SUCCESS | AUTO_FAILURE | MANUAL | SEQUENCE (default AUTO_SUCCESS).
+                mode=ServiceMode[os.getenv("QR_MODE", "AUTO_SUCCESS").upper()]
+                if os.getenv("QR_MODE", "AUTO_SUCCESS").upper() in ServiceMode.__members__
+                else ServiceMode.AUTO_SUCCESS,
                 timeout_seconds=30,
-                default_response="SUCCESS"
+                default_response="SUCCESS",
+                delay_seconds=int(os.getenv("QR_DELAY_SECONDS", "0")),
             ),
             "fiscal": ServiceConfig(
                 mode=ServiceMode.AUTO_SUCCESS,
