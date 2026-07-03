@@ -21,8 +21,8 @@ modelled on the YooKassa SBP-QR flow. Unlike the existing `/mocks/payment` endpo
    (webhook/callback) **and** remains **pollable** by the kiosk
    (`GET .../payments/{id}`) — the kiosk can rely on either or both.
 4. Can be **refunded** after it succeeds.
-5. Payments live **in memory only** and are **auto-purged ~1 minute** after creation
-   (no DB).
+5. Payments live **in memory only** and are **auto-purged after a retention window
+   (default 5 min, Telegram-settable)** (no DB).
 
 ### In scope (minimal, v1)
 - One-stage payments only (`capture: true` semantics — no hold/capture step).
@@ -32,7 +32,7 @@ modelled on the YooKassa SBP-QR flow. Unlike the existing `/mocks/payment` endpo
   (succeeded / canceled), in addition to polling.
 - `Idempotence-Key` header accepted but **ignored** (no DB — test service; see §6).
 - 20-second confirmation timeout → auto-cancel.
-- In-memory store with **~1-minute TTL** auto-cleanup per payment.
+- In-memory store with a **Telegram-settable retention (default 5 min)** per payment.
 - Telegram control reused from existing services (AUTO_SUCCESS / AUTO_FAILURE /
   MANUAL / SEQUENCE + delay).
 - **Pure YooKassa-shaped** payment/refund objects (no legacy `field_90_raw` slip).
@@ -40,7 +40,7 @@ modelled on the YooKassa SBP-QR flow. Unlike the existing `/mocks/payment` endpo
 ### Out of scope (future work)
 - Two-stage payments (`waiting_for_capture`, capture/cancel endpoints).
 - Real SBP/NSPK QR payloads, receipts (54-FZ), partial captures.
-- Persistence across restarts / beyond the 1-minute TTL (in-memory only).
+- Persistence across restarts / beyond the retention window (in-memory only).
 
 ---
 
@@ -386,12 +386,11 @@ the whole payload.)
 ## 4b. Retention (in-memory TTL)
 
 - Payments and refunds are held **in memory only**.
-- Each payment is auto-purged **~60 seconds after creation**. A background sweep (or lazy
-  check on access) removes expired records.
-- The TTL must exceed the confirmation timeout so there's always a poll window after the
-  result: **TTL = max(60s, confirmation_timeout + 40s)**. With the default 20s timeout
-  that's 60s, leaving ~40s to poll after a timeout; a fast confirm leaves more.
-- After purge, `GET /payments/{id}` returns `404 not_found`.
+- Retention is **configurable via Telegram (`/qr_ttl`), default 5 min** (`qr_record_ttl`).
+  This is how long a payment stays **queryable and refundable** before it's purged.
+- Effective TTL is never shorter than the active timer + a poll window:
+  **TTL = max(qr_record_ttl, confirmation_timeout + 40s, auto_resolve_delay + 40s)**.
+- After purge, `GET /payments/{id}` (and refunds for it) return `404 not_found`.
 
 ## 5. Telegram control
 
@@ -517,7 +516,8 @@ YooKassa-style error body:
 `cancellation_details.reason`; push callback **and** polling both supported; **two callback
 environments** of one kiosk (local ngrok + Hetzner white IP) — either can call in, both get
 every callback; inbound auth via a **single shared `X-Api-Key`** (`QR_API_KEY`; outbound
-callbacks unauthenticated); in-memory store with **~60s TTL from creation**;
+callbacks unauthenticated); in-memory store with **Telegram-settable retention (default
+5 min, `/qr_ttl`)**;
 `confirmation_data` = **Telegram deep link** (scan → bot shows sum + Approve/Decline);
 **MANUAL** = scan-to-confirm, **AUTO_SUCCESS/AUTO_FAILURE/SEQUENCE/Delay** as usual; QR
 confirmation **timeout configurable via Telegram** (default 20s); refunds **full-only**;

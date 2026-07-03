@@ -106,7 +106,8 @@ Poll (~every 2s) until terminal. **Three outcomes, two statuses:**
 | Declined | `canceled` | `general_decline` |
 | Timeout (20s) | `canceled` | `expired_on_confirmation` |
 
-`404 not_found` after the record's TTL (~60s from creation) — decide before then.
+`404 not_found` after the retention window (default **5 min** from creation,
+settable via `/qr_ttl`) — poll/refund before then.
 
 ---
 
@@ -164,6 +165,7 @@ Configure the QR service (`📲 QR (async·SBP)`) in the bot:
 | `/config` → QR | Mode: ✅ Always success / ❌ Always decline / 👤 Manual (scan→approve/decline) / 🔄 Sequence |
 | `/delay` → QR | **Auto-resolve delay** — how long a payment stays `pending` before auto-resolving in AUTO/SEQUENCE modes (simulates scan-and-pay). Default 0s |
 | `/qr_timeout` | **Manual confirmation timeout** — how long to wait for Approve/Decline in MANUAL before auto-declining. Default 20s |
+| `/qr_ttl` | **Record retention** — how long a payment stays queryable & refundable in memory. Default 5 min |
 | `/callbacks` | View/set/clear kiosk callback URLs |
 | `/status`, `/logs` | Inspect state and recent traffic |
 

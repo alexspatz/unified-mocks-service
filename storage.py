@@ -55,6 +55,8 @@ class InMemoryStorage:
         self.qr_api_key: str = os.getenv("QR_API_KEY", "test-secret")
         self.qr_require_auth: bool = os.getenv("QR_REQUIRE_AUTH", "true").lower() != "false"
         self.qr_confirmation_timeout: int = int(os.getenv("QR_CONFIRMATION_TIMEOUT", "20"))
+        # How long a QR payment/refund record stays in memory (queryable + refundable).
+        self.qr_record_ttl: int = int(os.getenv("QR_RECORD_TTL", "300"))  # 5 min default
         # Kiosk callback targets (both ngrok + hetzner); set at runtime via Telegram.
         self.kiosk_callback_urls: List[str] = [
             u.strip() for u in os.getenv("KIOSK_CALLBACK_URLS", "").split(",") if u.strip()

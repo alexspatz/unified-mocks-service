@@ -372,9 +372,9 @@ async def handle_qr_create_payment(body: dict) -> dict:
     _spawn(send_qr_telegram("📲 QR CREATED (pending)", qr_response(rec)))
 
     # Kick off async resolution + TTL purge (kept referenced to avoid GC).
-    # TTL must outlive whichever timer applies (auto-resolve delay OR confirmation
-    # timeout) plus a poll window.
-    ttl = max(60, timeout + 40, config.delay_seconds + 40)
+    # Retention (default 5 min, Telegram-settable) — but never shorter than whichever
+    # timer applies (auto-resolve delay OR confirmation timeout) plus a poll window.
+    ttl = max(storage.qr_record_ttl, timeout + 40, config.delay_seconds + 40)
     _spawn(_qr_resolve_after_create(payment_id))
     _spawn(_qr_purge_after(payment_id, ttl))
 

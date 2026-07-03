@@ -58,6 +58,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/config\\_all - Configure all services\n"
         "/delay - Response delay\n"
         "/qr\\_timeout - QR confirmation timeout\n"
+        "/qr\\_ttl - QR record retention\n"
         "/callbacks - Kiosk callback URLs\n"
         "/logs - View recent logs\n"
         "/help - Help",
@@ -143,6 +144,42 @@ async def qr_timeout_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     storage.qr_confirmation_timeout = seconds
     await query.edit_message_text(
         f"✅ QR confirmation timeout set to *{seconds}s*", parse_mode="Markdown"
+    )
+
+
+async def qr_ttl_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Configure how long a QR payment/refund stays in memory (queryable + refundable)."""
+    if not is_admin(update.effective_user.id):
+        await update.message.reply_text("⛔ Access denied")
+        return
+    keyboard = [[
+        InlineKeyboardButton("1 min", callback_data="qrttl_60"),
+        InlineKeyboardButton("2 min", callback_data="qrttl_120"),
+        InlineKeyboardButton("5 min", callback_data="qrttl_300"),
+    ], [
+        InlineKeyboardButton("10 min", callback_data="qrttl_600"),
+        InlineKeyboardButton("30 min", callback_data="qrttl_1800"),
+    ]]
+    cur = storage.qr_record_ttl
+    await update.message.reply_text(
+        f"🗄 *QR Record Retention*\n\n"
+        f"Current: *{cur}s* ({cur // 60}m {cur % 60}s)\n"
+        f"How long a QR payment stays queryable *and refundable* in memory before it is "
+        f"purged (no DB). Never shorter than the active timer + poll window.\n\nSelect:",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        parse_mode="Markdown",
+    )
+
+
+async def qr_ttl_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Apply the selected QR record retention."""
+    query = update.callback_query
+    await query.answer()
+    seconds = int(query.data.replace("qrttl_", ""))
+    storage.qr_record_ttl = seconds
+    await query.edit_message_text(
+        f"✅ QR record retention set to *{seconds}s* ({seconds // 60}m)",
+        parse_mode="Markdown",
     )
 
 
@@ -455,6 +492,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/config\\_all - Configure all services\n"
         "/delay - Set response delay for services\n"
         "/qr\\_timeout - Set QR confirmation timeout\n"
+        "/qr\\_ttl - Set QR record retention (memory)\n"
         "/callbacks - View/set kiosk callback URLs\n"
         "/logs \\[N\\] - Show last N logs (default 10, max 50)\n"
         "/help - This help message\n\n"
@@ -685,9 +723,11 @@ def create_bot_application() -> Application:
 
     # QR async payment handlers
     application.add_handler(CommandHandler("qr_timeout", qr_timeout_command))
+    application.add_handler(CommandHandler("qr_ttl", qr_ttl_command))
     application.add_handler(CommandHandler("callbacks", callbacks_command))
     application.add_handler(CallbackQueryHandler(qr_confirm_callback, pattern="^qr(ok|no)_"))
     application.add_handler(CallbackQueryHandler(qr_timeout_callback, pattern="^qrtimeout_"))
+    application.add_handler(CallbackQueryHandler(qr_ttl_callback, pattern="^qrttl_"))
 
     # Manual response handler
     application.add_handler(CallbackQueryHandler(handle_manual_response, pattern="^manual_"))
