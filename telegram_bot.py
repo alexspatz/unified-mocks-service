@@ -208,9 +208,16 @@ async def status_detailed(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def config_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Start configuration conversation"""
+    """Start configuration conversation.
+
+    Works both as the /config command (update.message) and when re-entered from the
+    « Back button (update.callback_query) — the latter has no update.message.
+    """
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Access denied")
+        if update.callback_query:
+            await update.callback_query.edit_message_text("⛔ Access denied")
+        else:
+            await update.message.reply_text("⛔ Access denied")
         return ConversationHandler.END
 
     keyboard = [
@@ -223,11 +230,15 @@ async def config_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    await update.message.reply_text(
-        "⚙️ *Service Configuration*\n\nSelect service to configure:",
-        reply_markup=reply_markup,
-        parse_mode="Markdown"
-    )
+    text = "⚙️ *Service Configuration*\n\nSelect service to configure:"
+    if update.callback_query:
+        await update.callback_query.edit_message_text(
+            text, reply_markup=reply_markup, parse_mode="Markdown"
+        )
+    else:
+        await update.message.reply_text(
+            text, reply_markup=reply_markup, parse_mode="Markdown"
+        )
 
     return SELECT_SERVICE
 
@@ -254,11 +265,13 @@ async def select_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
     reply_markup = InlineKeyboardMarkup(keyboard)
 
     # QR is the odd one out: async, stateful, scan-to-confirm. Call it out clearly.
+    # Keep this plain (no italics/arrows/escaped underscores) — legacy Markdown chokes
+    # on those and the message silently fails to render.
     if service == "qr_first_provider":
         header = (
-            "⚙️ *Configure QR (async · SBP)*\n"
-            "_Stateful QR payment. Manual = user scans QR → approves/declines in Telegram; "
-            "otherwise auto-resolves. Timeout auto-declines (see /qr\\_timeout)._\n\n"
+            "⚙️ *Configure QR (async·SBP)*\n\n"
+            "Stateful QR payment. Manual = user scans the QR and approves/declines "
+            "in Telegram; other modes auto-resolve. Timeout auto-declines.\n\n"
             "Select mode:"
         )
     else:
