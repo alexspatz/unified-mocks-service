@@ -175,12 +175,17 @@ def qr_response(rec: dict) -> dict:
     return out
 
 
-async def notify_kiosks(rec: dict, event: str):
-    """Best-effort push of a status notification to every configured kiosk URL."""
+def qr_webhook_body(event: str, obj: dict) -> dict:
+    """YooKassa-style notification envelope shared by the kiosk webhook and the
+    Telegram payload message."""
+    return {"event": event, "type": "notification", "object": obj}
+
+
+async def notify_kiosks(body: dict):
+    """Best-effort push of a webhook body to every configured kiosk URL."""
     urls = list(storage.kiosk_callback_urls)
     if not urls:
         return
-    body = {"event": event, "type": "notification", "object": qr_response(rec)}
     try:
         import httpx
     except Exception as e:  # pragma: no cover
@@ -190,9 +195,27 @@ async def notify_kiosks(rec: dict, event: str):
         for url in urls:
             try:
                 await client.post(url, json=body)
-                print(f"📤 QR callback {event} -> {url}")
+                print(f"📤 QR callback {body.get('event')} -> {url}")
             except Exception as e:
                 print(f"❌ QR callback to {url} failed: {e}")
+
+
+async def send_qr_telegram(title: str, payload: dict):
+    """Send the full QR event payload (as-is JSON) to the Telegram bot / admins
+    (zc-edge-connector), ALWAYS — independent of whether a kiosk callback URL is set.
+    Sent as plain text (no Markdown) so arbitrary JSON never breaks parsing."""
+    if not _bot_app:
+        return
+    from telegram_bot import TELEGRAM_ADMIN_IDS
+    if not TELEGRAM_ADMIN_IDS:
+        return
+    import json
+    text = f"{title}\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
+    for admin_id in TELEGRAM_ADMIN_IDS:
+        try:
+            await _bot_app.bot.send_message(chat_id=admin_id, text=text)
+        except Exception as e:
+            print(f"Error sending QR payload to {admin_id}: {e}")
 
 
 async def resolve_qr_payment(payment_id: str, status: str, reason: str = None):
@@ -216,30 +239,45 @@ async def resolve_qr_payment(payment_id: str, status: str, reason: str = None):
         event, log_status = "payment.canceled", "FAILURE"
 
     config = storage.get_config("qr_first_provider")
-    log = LogEntry(
+    body = qr_webhook_body(event, qr_response(rec))
+    storage.add_log(LogEntry(
         timestamp=now.isoformat(),
         service="qr_first_provider",
         request={"payment_id": payment_id, "order_id": rec.get("order_id")},
-        response=qr_response(rec),
+        response=body,
         mode=config.mode.value,
         status=log_status,
-    )
-    storage.add_log(log)
-    await send_log_notification(log)
-    await notify_kiosks(rec, event)
+    ))
+    # Always send the full payload to the bot (zc-edge-connector); then push to kiosk URLs.
+    await send_qr_telegram(f"📲 QR {status.upper()} — {event}", body)
+    await notify_kiosks(body)
 
 
 async def _qr_resolve_after_create(payment_id: str):
-    """Drive the outcome per configured mode (async, non-blocking on create)."""
+    """Drive the outcome per configured mode (async, non-blocking on create).
+
+    Two independent QR timers (see spec §4):
+    - MANUAL: `qr_confirmation_timeout` — wait for the Telegram decision, else auto-decline.
+    - AUTO_*/SEQUENCE: `delay_seconds` (the QR "auto-resolve delay") — stay pending that
+      long to simulate the user scanning & paying, then resolve.
+    """
     rec = storage.qr_payments.get(payment_id)
     if not rec:
         return
     config = storage.get_config("qr_first_provider")
     mode = config.mode
 
-    if mode == ServiceMode.AUTO_SUCCESS:
-        await resolve_qr_payment(payment_id, "succeeded")
-    elif mode == ServiceMode.AUTO_FAILURE:
+    if mode == ServiceMode.MANUAL:
+        # Wait for a Telegram Approve/Decline; if none arrives in time, auto-decline.
+        await asyncio.sleep(storage.qr_confirmation_timeout)
+        await resolve_qr_payment(payment_id, "canceled", "expired_on_confirmation")
+        return
+
+    # AUTO_SUCCESS / AUTO_FAILURE / SEQUENCE: simulate time-to-pay, then resolve.
+    if config.delay_seconds > 0:
+        await asyncio.sleep(config.delay_seconds)
+
+    if mode == ServiceMode.AUTO_FAILURE:
         await resolve_qr_payment(payment_id, "canceled", "general_decline")
     elif mode == ServiceMode.SEQUENCE:
         seq = storage.get_next_sequence_response("qr_first_provider")
@@ -247,9 +285,8 @@ async def _qr_resolve_after_create(payment_id: str):
             await resolve_qr_payment(payment_id, "succeeded")
         else:
             await resolve_qr_payment(payment_id, "canceled", "general_decline")
-    else:  # MANUAL — wait for a Telegram decision, else time out
-        await asyncio.sleep(storage.qr_confirmation_timeout)
-        await resolve_qr_payment(payment_id, "canceled", "expired_on_confirmation")
+    else:  # AUTO_SUCCESS (and any default)
+        await resolve_qr_payment(payment_id, "succeeded")
 
 
 async def _qr_purge_after(payment_id: str, ttl: int):
@@ -258,13 +295,26 @@ async def _qr_purge_after(payment_id: str, ttl: int):
     storage.qr_payments.pop(payment_id, None)
 
 
-async def handle_qr_create_payment(body: dict) -> dict:
-    """POST /mocks/QRFirtsProvider/payments — create an async QR payment (pending)."""
-    config = storage.get_config("qr_first_provider")
+# Hold strong references to background tasks — asyncio only keeps weak refs, so
+# without this a resolution/timeout task can be GC'd before it runs.
+_qr_tasks: set = set()
 
-    # Apply configured delay to the create response (like other mocks).
-    if config.delay_seconds > 0:
-        await asyncio.sleep(config.delay_seconds)
+
+def _spawn(coro):
+    task = asyncio.create_task(coro)
+    _qr_tasks.add(task)
+    task.add_done_callback(_qr_tasks.discard)
+    return task
+
+
+async def handle_qr_create_payment(body: dict) -> dict:
+    """POST /mocks/QRFirtsProvider/payments — create an async QR payment (pending).
+
+    Create ALWAYS returns `pending` immediately (no response delay). The two QR timers
+    are applied afterwards by _qr_resolve_after_create: the auto-resolve `delay_seconds`
+    (auto modes) or the `qr_confirmation_timeout` (manual).
+    """
+    config = storage.get_config("qr_first_provider")
 
     # Tolerant amount extraction — accept YooKassa `amount.value`, the kiosk's existing
     # `sum` field, or a bare numeric `amount`. Never reject on a missing/odd amount
@@ -309,7 +359,8 @@ async def handle_qr_create_payment(body: dict) -> dict:
     }
     storage.qr_payments[payment_id] = rec
 
-    # Log creation (no Telegram spam — the meaningful notification is at resolution).
+    # Log creation and notify the bot with the pending payload (non-blocking so the
+    # create response stays instant).
     storage.add_log(LogEntry(
         timestamp=now.isoformat(),
         service="qr_first_provider",
@@ -318,11 +369,14 @@ async def handle_qr_create_payment(body: dict) -> dict:
         mode=config.mode.value,
         status="pending",
     ))
+    _spawn(send_qr_telegram("📲 QR CREATED (pending)", qr_response(rec)))
 
-    # Kick off async resolution + TTL purge.
-    ttl = max(60, timeout + 40)
-    asyncio.create_task(_qr_resolve_after_create(payment_id))
-    asyncio.create_task(_qr_purge_after(payment_id, ttl))
+    # Kick off async resolution + TTL purge (kept referenced to avoid GC).
+    # TTL must outlive whichever timer applies (auto-resolve delay OR confirmation
+    # timeout) plus a poll window.
+    ttl = max(60, timeout + 40, config.delay_seconds + 40)
+    _spawn(_qr_resolve_after_create(payment_id))
+    _spawn(_qr_purge_after(payment_id, ttl))
 
     return qr_response(rec)
 
@@ -372,17 +426,17 @@ async def handle_qr_create_refund(body: dict) -> dict:
     rec["refunds"].append(refund_id)
 
     config = storage.get_config("qr_first_provider")
-    log = LogEntry(
+    wh = qr_webhook_body("refund.succeeded", refund)
+    storage.add_log(LogEntry(
         timestamp=now.isoformat(),
         service="qr_first_provider",
         request=body,
-        response=refund,
+        response=wh,
         mode=config.mode.value,
         status="SUCCESS",
-    )
-    storage.add_log(log)
-    await send_log_notification(log)
-    await notify_kiosks(rec, "refund.succeeded")
+    ))
+    await send_qr_telegram("📲 QR REFUND — refund.succeeded", wh)
+    await notify_kiosks(wh)
 
     return refund
 
@@ -767,7 +821,7 @@ async def send_log_notification(log: LogEntry):
     if not _bot_app:
         return
 
-    from telegram_bot import TELEGRAM_ADMIN_IDS
+    from telegram_bot import TELEGRAM_ADMIN_IDS, service_label
 
     if not TELEGRAM_ADMIN_IDS:
         return
@@ -776,7 +830,7 @@ async def send_log_notification(log: LogEntry):
     time = datetime.fromisoformat(log.timestamp).strftime("%H:%M:%S")
 
     text = (
-        f"{emoji} *{log.service.upper()}* - {log.status}\n"
+        f"{emoji} *{service_label(log.service)}* - {log.status}\n"
         f"Time: `{time}`\n"
         f"Mode: `{log.mode}`"
     )

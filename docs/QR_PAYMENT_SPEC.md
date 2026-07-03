@@ -113,15 +113,21 @@ KIOSK_CALLBACK_URLS = []              # in-code default empty; set at runtime vi
   `TELEGRAM_CHAT_ID`) are untouched.
 
 ### Inbound (kiosk → mock) — authenticated
+Real YooKassa uses **HTTP Basic auth on every request** (stateless — no session/token):
+`Authorization: Basic base64("<shopId>:<secretKey>")`. The mock mirrors this so the kiosk
+can authenticate exactly as it would against real YooKassa.
+
 - Either environment may call every endpoint (`/payments`, `/payments/{id}`, `/refunds`).
-- Each request must carry the shared secret in a header: **`X-Api-Key: <secret>`**
-  (or `Authorization: Bearer <secret>`).
-- The mock accepts the request iff the key equals `QR_API_KEY`. Missing/wrong key →
-  **`401 unauthorized`** (see §7). This exists specifically so you can test the kiosk's
-  auth wiring.
-- `QR_REQUIRE_AUTH` (default `true`) can disable the check for quick local testing.
-- The mock does **not** try to identify *which* environment sent the request (one shared
-  key, and both get every callback anyway) — origin is irrelevant to the flow.
+- Accepted credentials (any of):
+  1. **`Authorization: Basic base64(shopId:secretKey)`** — the YooKassa way. Any `shopId`
+     is accepted; the `secretKey` must equal `QR_API_KEY`. (`curl -u shop:secret`)
+  2. `X-Api-Key: <secret>` — convenience header for quick curl tests.
+  3. `Authorization: Bearer <secret>` — also accepted.
+- Wrong/missing credentials → **`401 unauthorized`** (see §7). This exists so you can test
+  the kiosk's auth wiring.
+- `QR_REQUIRE_AUTH` (default `true`) disables the check for quick local testing.
+- Stateless & per-request (like YooKassa) — no sessions. The mock doesn't care *which*
+  environment sent the request (both get every callback anyway); `shopId` is not validated.
 
 ### Outbound (mock → kiosk) — NOT authenticated
 - Status callbacks are pushed to **every** URL in `KIOSK_CALLBACK_URLS`, regardless of
@@ -142,7 +148,7 @@ All under `/mocks/QRFirtsProvider`.
 | Header | Required | Notes |
 |---|---|---|
 | `Content-Type: application/json` | yes | |
-| `X-Api-Key` | yes | Shared secret; must equal `QR_API_KEY` (see §2a). Applies to **all** QR endpoints. |
+| `Authorization` | yes* | `Basic base64(shopId:secretKey)` (YooKassa) — or `X-Api-Key: <secret>` / `Bearer <secret>`. Secret must equal `QR_API_KEY` (§2a). Applies to **all** QR endpoints. |
 | `Idempotence-Key` | optional | Accepted but **ignored** — no dedup (test mock, no DB; see §6). |
 
 **Request body**
@@ -319,19 +325,21 @@ https://t.me/<TELEGRAM_BOT_USERNAME>?start=<payment_id>
 - Who may confirm: restricted to `TELEGRAM_ADMIN_IDS` by default (test-grade); can be
   opened to any user via config.
 
-### Timeout
-- On create, `expires_at = created_at + config.timeout_seconds` (**configurable via
-  Telegram**, default **20s** — see §5).
-- If no decision by `expires_at`, the payment auto-transitions to `canceled` with
-  `reason: expired_on_confirmation`. Enforced lazily on poll and via a background sweep.
+### Two independent QR timers
+Create **always returns `pending` immediately** (no response delay). Exactly one timer
+then applies, depending on mode:
 
-### Non-manual modes
-- **AUTO_SUCCESS / AUTO_FAILURE / SEQUENCE:** resolve automatically on create, without
-  waiting for a Telegram scan (the QR/deep link is still returned but scanning is
-  optional). AUTO_SUCCESS → `succeeded`; AUTO_FAILURE → `canceled` (`general_decline`);
-  SEQUENCE alternates per the configured pattern.
-- `delay_seconds` from config applies to the **create** response, consistent with other
-  mocks.
+| Timer | Mode | Meaning | Set via |
+|---|---|---|---|
+| **Confirmation timeout** (`qr_confirmation_timeout`, default 20s) | MANUAL | wait this long for the Telegram Approve/Decline; if none → `canceled` (`expired_on_confirmation`) | `/qr_timeout` |
+| **Auto-resolve delay** (`delay_seconds`, default 0s) | AUTO_SUCCESS / AUTO_FAILURE / SEQUENCE | stay `pending` this long (simulating the user scanning & paying), then resolve to the outcome | `/delay` → QR |
+
+- They never overlap — a payment uses one or the other.
+- `expires_at` on the pending object reflects the manual confirmation deadline.
+- **AUTO_SUCCESS** → `succeeded`; **AUTO_FAILURE** → `canceled` (`general_decline`);
+  **SEQUENCE** alternates per the configured pattern — each after the auto-resolve delay.
+- The in-memory TTL is stretched to outlive whichever timer is larger, so there's always
+  a poll window after the result.
 
 ---
 
@@ -368,6 +376,13 @@ kiosk relies on polling.
   not retried.
 - If `KIOSK_CALLBACK_URLS` is empty, the push is skipped and the kiosk relies on polling.
 
+**Telegram mirror (always on).** Independent of any kiosk URL, the mock also sends the
+**full payload as-is** to the Telegram bot (zc-edge-connector / `TELEGRAM_ADMIN_IDS`) for
+every QR event — **create** (pending), **succeeded**, **canceled** (decline/timeout), and
+**refund** — as plain-text JSON. This gives you visibility into the exact webhook body
+even when no callback URL is configured. (Other services send a brief summary; QR sends
+the whole payload.)
+
 ## 4b. Retention (in-memory TTL)
 
 - Payments and refunds are held **in memory only**.
@@ -398,15 +413,17 @@ description** so it's never confused with the synchronous services.
 |---|---|---|
 | AUTO_SUCCESS | ✅ Always success | create → `succeeded` immediately (no scan needed) |
 | AUTO_FAILURE | ❌ Always decline | create → `canceled` (`general_decline`) immediately |
-| MANUAL | 👤 Manual (scan → approve/decline) | stays `pending`; the deep-link/QR opens the bot showing the **sum** + **✅ Approve / ❌ Decline**; timeout → canceled |
-| SEQUENCE | 🔄 Sequence | alternates succeeded/canceled per configured pattern |
-| — Delay | ⏱ Delay | added latency on the **create** response (independent of mode) |
+| MANUAL | 👤 Manual (scan → approve/decline) | stays `pending`; the deep-link/QR opens the bot showing the **sum** + **✅ Approve / ❌ Decline**; confirmation timeout → canceled |
+| SEQUENCE | 🔄 Sequence | alternates succeeded/canceled per configured pattern (after the auto-resolve delay) |
 
-### QR-specific configurable timeout
-- The confirmation **timeout is configurable via Telegram** (new for QR), in addition to
-  the shared `delay`. A `/config`/dedicated screen lets you pick the QR confirmation
-  window (e.g. 10 / 20 / 30 / 60s); default **20s**.
-- Stored on the `qr_first_provider` config; drives `expires_at` (§4).
+### Two QR timers (clearly separated in Telegram)
+- **`/delay` → QR — "Auto-resolve delay":** time a QR payment stays `pending` before it
+  auto-resolves in AUTO/SEQUENCE modes (simulates scan-and-pay). Default **0s**. Stored as
+  `delay_seconds`.
+- **`/qr_timeout` — "Manual confirmation timeout":** time to wait for Approve/Decline in
+  MANUAL mode before auto-declining (`expired_on_confirmation`). Default **20s** (options
+  10/20/30/60s). Stored as `qr_confirmation_timeout`; drives `expires_at`.
+- See §4 for the full timer semantics. The two are never active at once.
 
 ### Manual approval message
 When a scanned deep link opens the bot (`/start <payment_id>`), the bot renders the
@@ -436,7 +453,7 @@ YooKassa-style error body:
 ```
 | Code | HTTP | When |
 |---|---|---|
-| `unauthorized` | 401 | Missing/wrong `X-Api-Key` (≠ `QR_API_KEY`, when `QR_REQUIRE_AUTH=true`). See §2a. |
+| `unauthorized` | 401 | Missing/wrong credentials — Basic secret / `X-Api-Key` / Bearer ≠ `QR_API_KEY` (when `QR_REQUIRE_AUTH=true`). See §2a. |
 | `not_found` | 404 | Unknown payment/refund id. |
 | `invalid_request` | 400 | Refund with no `payment_id`; refund of a non-succeeded payment; refund > payment amount. |
 | `internal_server_error` | 500 | Unexpected. |

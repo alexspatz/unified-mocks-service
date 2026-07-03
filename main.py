@@ -3,6 +3,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from contextlib import asynccontextmanager
 from typing import Union, Optional
+import base64
 import uvicorn
 
 from models import (
@@ -125,14 +126,37 @@ def require_qr_auth(
     x_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
 ):
-    """Validate the shared test secret (X-Api-Key or Authorization: Bearer)."""
+    """Authenticate the kiosk. Matches real YooKassa (HTTP Basic: shopId:secretKey)
+    and also accepts X-Api-Key / Bearer as convenience fallbacks for curl tests.
+
+    Real YooKassa is stateless per-request Basic auth (no session/token): the store
+    sends `Authorization: Basic base64("<shopId>:<secretKey>")` on every call. Here we
+    accept any shopId and check the secretKey against QR_API_KEY (test-grade).
+    """
     if not storage.qr_require_auth:
         return
-    key = x_api_key
-    if not key and authorization and authorization.lower().startswith("bearer "):
-        key = authorization[7:].strip()
-    if key != storage.qr_api_key:
-        raise QRError(401, "unauthorized", "Invalid or missing X-Api-Key")
+
+    # 1) Convenience header for quick curl tests
+    if x_api_key and x_api_key == storage.qr_api_key:
+        return
+
+    if authorization:
+        scheme, _, rest = authorization.partition(" ")
+        scheme = scheme.lower()
+        # 2) HTTP Basic — the YooKassa way: base64("<shopId>:<secretKey>")
+        if scheme == "basic":
+            try:
+                decoded = base64.b64decode(rest.strip()).decode("utf-8")
+                _shop_id, _, secret = decoded.partition(":")  # any shopId; check secret
+                if secret == storage.qr_api_key:
+                    return
+            except Exception:
+                pass
+        # 3) Bearer <secret> — also accepted
+        elif scheme == "bearer" and rest.strip() == storage.qr_api_key:
+            return
+
+    raise QRError(401, "unauthorized", "Invalid or missing credentials")
 
 
 @app.post("/mocks/QRFirtsProvider/payments")

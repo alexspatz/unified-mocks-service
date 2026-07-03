@@ -22,16 +22,22 @@ All QR endpoints are under: **`/mocks/QRFirtsProvider`**
 
 ## Authentication (test-grade)
 
-Every request from the kiosk **must** include the shared secret:
+Real YooKassa uses **HTTP Basic auth on every request** (stateless, no session):
+`Authorization: Basic base64("<shopId>:<secretKey>")`. The mock accepts that, so your
+kiosk can authenticate exactly as it will against real YooKassa.
 
-```
-X-Api-Key: test-secret
-```
+Accepted (any one of):
 
-(Also accepted: `Authorization: Bearer test-secret`.)
+| Method | How | curl |
+|---|---|---|
+| **HTTP Basic** (YooKassa) | `Authorization: Basic base64(shopId:secret)` — any shopId, secret must match | `-u any_shop:test-secret` |
+| X-Api-Key (convenience) | `X-Api-Key: test-secret` | `-H "X-Api-Key: test-secret"` |
+| Bearer | `Authorization: Bearer test-secret` | `-H "Authorization: Bearer test-secret"` |
 
-- Test key: **`test-secret`**  (default `QR_API_KEY`)
-- Missing/wrong key → `401 { "type":"error", "code":"unauthorized", ... }`
+- Test secret: **`test-secret`** (default `QR_API_KEY`). Any `shopId` is accepted; only the
+  secret is checked.
+- Stateless / per-request (like YooKassa) — no login, no session, no token refresh.
+- Missing/wrong secret → `401 { "type":"error", "code":"unauthorized", ... }`
 - Outbound callbacks the mock sends to **you** are **not** authenticated.
 
 ---
@@ -41,9 +47,10 @@ X-Api-Key: test-secret
 **`POST /mocks/QRFirtsProvider/payments`**
 
 ```bash
+# -u <shopId>:<secret> sends Authorization: Basic — the YooKassa way
 curl -X POST "https://unified-mocks-service-production.up.railway.app/mocks/QRFirtsProvider/payments" \
+  -u any_shop:test-secret \
   -H "Content-Type: application/json" \
-  -H "X-Api-Key: test-secret" \
   -d '{
         "amount": { "value": "200.00", "currency": "RUB" },
         "capture": true,
@@ -88,7 +95,7 @@ bot where the payment is approved/declined. Keep the returned **`id`** — you n
 
 ```bash
 curl "https://unified-mocks-service-production.up.railway.app/mocks/QRFirtsProvider/payments/2419a771-000f-5000-9000-1edaf29243f2" \
-  -H "X-Api-Key: test-secret"
+  -u any_shop:test-secret
 ```
 
 Poll (~every 2s) until terminal. **Three outcomes, two statuses:**
@@ -109,8 +116,8 @@ Poll (~every 2s) until terminal. **Three outcomes, two statuses:**
 
 ```bash
 curl -X POST "https://unified-mocks-service-production.up.railway.app/mocks/QRFirtsProvider/refunds" \
+  -u any_shop:test-secret \
   -H "Content-Type: application/json" \
-  -H "X-Api-Key: test-secret" \
   -d '{
         "payment_id": "2419a771-000f-5000-9000-1edaf29243f2",
         "amount": { "value": "200.00", "currency": "RUB" }
@@ -155,13 +162,16 @@ Configure the QR service (`📲 QR (async·SBP)`) in the bot:
 | Command | Purpose |
 |---|---|
 | `/config` → QR | Mode: ✅ Always success / ❌ Always decline / 👤 Manual (scan→approve/decline) / 🔄 Sequence |
-| `/delay` → QR | Add latency to the create response |
-| `/qr_timeout` | Confirmation timeout (10/20/30/60s; default 20s) |
+| `/delay` → QR | **Auto-resolve delay** — how long a payment stays `pending` before auto-resolving in AUTO/SEQUENCE modes (simulates scan-and-pay). Default 0s |
+| `/qr_timeout` | **Manual confirmation timeout** — how long to wait for Approve/Decline in MANUAL before auto-declining. Default 20s |
 | `/callbacks` | View/set/clear kiosk callback URLs |
 | `/status`, `/logs` | Inspect state and recent traffic |
 
+**Two separate QR timers** (never active at once): `/delay` → QR is the *auto-resolve
+delay* (auto modes); `/qr_timeout` is the *manual confirmation window* (manual mode).
+
 **Manual mode:** the QR opens the bot showing the sum + **✅ Approve / ❌ Decline** (admins
-only). **Auto modes** resolve without scanning.
+only). **Auto modes** resolve after the auto-resolve delay without scanning.
 
 ---
 
@@ -171,7 +181,7 @@ YooKassa-style body: `{ "type":"error", "code":"...", "description":"..." }`
 
 | HTTP | code | When |
 |---|---|---|
-| 401 | `unauthorized` | Missing/wrong `X-Api-Key` |
+| 401 | `unauthorized` | Missing/wrong credentials (Basic secret / `X-Api-Key` / Bearer) |
 | 404 | `not_found` | Unknown payment/refund id (or purged after TTL) |
 | 400 | `invalid_request` | Refund with no `payment_id`; refund of non-succeeded payment; refund > amount |
 

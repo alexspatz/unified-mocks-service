@@ -26,6 +26,16 @@ def is_admin(user_id: int) -> bool:
     return user_id in TELEGRAM_ADMIN_IDS
 
 
+# Display names for service keys. Keys with underscores (e.g. "qr_first_provider")
+# break legacy Telegram Markdown when interpolated as-is, so map them to safe labels.
+SERVICE_LABELS = {"qr_first_provider": "QR"}
+
+
+def service_label(service: str) -> str:
+    """Markdown-safe display name for a service key."""
+    return SERVICE_LABELS.get(service, service.upper())
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Start command handler. Doubles as the QR deep-link approval screen:
     scanning a QR opens `https://t.me/<bot>?start=<payment_id>`, which lands here
@@ -115,10 +125,11 @@ async def qr_timeout_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         InlineKeyboardButton("60s", callback_data="qrtimeout_60"),
     ]]
     await update.message.reply_text(
-        f"⏳ *QR Confirmation Timeout*\n\n"
+        f"⏳ *QR Manual Confirmation Timeout*\n\n"
         f"Current: *{storage.qr_confirmation_timeout}s*\n"
-        f"After this, an unconfirmed QR payment auto-declines "
-        f"(`expired_on_confirmation`).\n\nSelect:",
+        f"*MANUAL mode only* — how long to wait for Approve/Decline before the QR payment "
+        f"auto-declines (`expired_on_confirmation`).\n"
+        f"For AUTO/SEQUENCE timing use /delay → QR.\n\nSelect:",
         reply_markup=InlineKeyboardMarkup(keyboard),
         parse_mode="Markdown",
     )
@@ -174,7 +185,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     for service_name, config in configs.items():
         emoji = "✅" if config.mode == ServiceMode.AUTO_SUCCESS else "❌" if config.mode == ServiceMode.AUTO_FAILURE else "👤" if config.mode == ServiceMode.MANUAL else "🔄"
-        status_text += f"{emoji} *{service_name.upper()}*: {config.mode.value}\n"
+        status_text += f"{emoji} *{service_label(service_name)}*: `{config.mode.value}`\n"
 
     await update.message.reply_text(status_text, parse_mode="Markdown")
 
@@ -191,7 +202,7 @@ async def status_detailed(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     for service_name, config in configs.items():
         emoji = "✅" if config.mode == ServiceMode.AUTO_SUCCESS else "❌" if config.mode == ServiceMode.AUTO_FAILURE else "👤" if config.mode == ServiceMode.MANUAL else "🔄"
-        status_text += f"{emoji} *{service_name.upper()}*\n"
+        status_text += f"{emoji} *{service_label(service_name)}*\n"
         status_text += f"  Mode: `{config.mode.value}`\n"
         status_text += f"  Delay: {config.delay_seconds}s\n"
         status_text += f"  Timeout: {config.timeout_seconds}s\n"
@@ -275,7 +286,7 @@ async def select_service(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Select mode:"
         )
     else:
-        header = f"⚙️ *Configure {service.upper()}*\n\nSelect mode:"
+        header = f"⚙️ *Configure {service_label(service)}*\n\nSelect mode:"
 
     await query.edit_message_text(
         header,
@@ -316,7 +327,7 @@ async def select_mode(update: Update, context: ContextTypes.DEFAULT_TYPE):
     storage.update_config(service, config)
 
     await query.edit_message_text(
-        f"✅ *{service.upper()}* configured\n\n"
+        f"✅ *{service_label(service)}* configured\n\n"
         f"Mode: `{mode}`",
         parse_mode="Markdown"
     )
@@ -343,7 +354,7 @@ async def input_sequence(update: Update, context: ContextTypes.DEFAULT_TYPE):
         storage.update_config(service, config)
 
         await update.message.reply_text(
-            f"✅ *{service.upper()}* configured\n\n"
+            f"✅ *{service_label(service)}* configured\n\n"
             f"Mode: SEQUENCE\n"
             f"Success: {success_count}\n"
             f"Failure: {failure_count}",
@@ -428,7 +439,7 @@ async def logs(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for log in log_entries:
         emoji = "✅" if log.status in ["SUCCESS", "OK"] else "❌"
         time = datetime.fromisoformat(log.timestamp).strftime("%H:%M:%S")
-        logs_text += f"{emoji} `{time}` {log.service.upper()} - {log.status}\n"
+        logs_text += f"{emoji} `{time}` {service_label(log.service)} - {log.status}\n"
 
     await update.message.reply_text(logs_text, parse_mode="Markdown")
 
@@ -525,10 +536,21 @@ async def delay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    service_name = "All Services" if service == "all" else service.upper()
+    service_name = "All Services" if service == "all" else service_label(service)
+    # For QR this knob is the AUTO-RESOLVE delay (auto modes), not a response delay —
+    # spell that out so it's not confused with the manual confirmation timeout.
+    if service == "qr_first_provider":
+        body = (
+            "⏱ *QR Auto-resolve Delay*\n\n"
+            "In AUTO/SEQUENCE modes, how long the QR payment stays *pending* before it "
+            "auto-resolves (simulates the user scanning & paying).\n"
+            "For the manual confirmation window use `/qr_timeout`.\n\n"
+            "Select duration:"
+        )
+    else:
+        body = f"⏱ *Set Delay for {service_name}*\n\nSelect delay duration:"
     await query.edit_message_text(
-        f"⏱ *Set Delay for {service_name}*\n\n"
-        f"Select delay duration:",
+        body,
         reply_markup=reply_markup,
         parse_mode="Markdown"
     )
@@ -556,7 +578,7 @@ async def setdelay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         config.delay_seconds = delay
         storage.update_config(svc, config)
 
-    service_name = "All Services" if service == "all" else service.upper()
+    service_name = "All Services" if service == "all" else service_label(service)
     await query.edit_message_text(
         f"✅ *Delay Updated*\n\n"
         f"Service: {service_name}\n"
