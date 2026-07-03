@@ -2,7 +2,8 @@
 
 YooKassa-style **async SBP-QR** payment mock. Create a payment, show the returned QR,
 the user approves/declines in Telegram (or it auto-resolves), then poll and/or receive a
-callback. Full design: [docs/QR_PAYMENT_SPEC.md](docs/QR_PAYMENT_SPEC.md).
+callback. Configure it from Telegram: **[QRCONFIG.md](QRCONFIG.md)**. Full design:
+[docs/QR_PAYMENT_SPEC.md](docs/QR_PAYMENT_SPEC.md).
 
 ---
 

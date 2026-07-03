@@ -31,7 +31,8 @@ modelled on the YooKassa SBP-QR flow. Unlike the existing `/mocks/payment` endpo
 - **Outbound status callback** to the kiosk on every terminal transition
   (succeeded / canceled), in addition to polling.
 - `Idempotence-Key` header accepted but **ignored** (no DB — test service; see §6).
-- 20-second confirmation timeout → auto-cancel.
+- Two Telegram-settable timers: **manual confirmation timeout** (default 20s → auto-cancel)
+  and **auto-resolve delay** (default 0s, auto modes) — see §4.
 - In-memory store with a **Telegram-settable retention (default 5 min)** per payment.
 - Telegram control reused from existing services (AUTO_SUCCESS / AUTO_FAILURE /
   MANUAL / SEQUENCE + delay).
@@ -48,22 +49,25 @@ modelled on the YooKassa SBP-QR flow. Unlike the existing `/mocks/payment` endpo
 
 A new in-memory store holds QR payments keyed by their UUID.
 
-### PaymentRecord
-| Field | Type | Notes |
-|---|---|---|
-| `id` | UUID (str) | Server-generated on create. Primary key. |
-| `status` | enum | `pending` \| `succeeded` \| `canceled` |
-| `paid` | bool | `false` until `succeeded`; `true` when `succeeded`. |
-| `amount_value` | str | Decimal string, 2 dp, e.g. `"200.00"`. |
-| `amount_currency` | str | `"RUB"` (default). |
-| `order_id` | int/str | Echoed from request (optional). |
-| `description` | str | Optional, echoed. |
-| `confirmation_data` | str | Telegram deep link `https://t.me/<bot>?start=<id>` encoded into the QR (§4). |
-| `created_at` | ISO-8601 | UTC. |
-| `expires_at` | ISO-8601 | `created_at + timeout` (default 20s). |
-| `cancellation_reason` | str/null | e.g. `expired_on_confirmation`, `general_decline`. |
-| `refunds` | list | Refund IDs associated with this payment. |
-| `metadata` | object | Optional passthrough. |
+### Payment object (fields as returned by the API — see §3 for exact per-status shapes)
+| Field | Type | When present | Notes |
+|---|---|---|---|
+| `id` | UUID (str) | always | Server-generated on create. Primary key. |
+| `status` | enum | always | `pending` \| `succeeded` \| `canceled` |
+| `paid` | bool | always | `true` only when `succeeded`. |
+| `amount` | object | always | `{ "value": "200.00", "currency": "RUB" }` (currency defaults `RUB`). |
+| `created_at` | ISO-8601 | always | UTC. |
+| `description` | str \| null | always | Echoed from request; `null` if absent. |
+| `metadata` | object | always | Echoed passthrough; `{}` if none. |
+| `test` | bool | always | `true`. |
+| `confirmation` | object | `pending` | `{ "type": "qr", "confirmation_data": "https://t.me/<bot>?start=<id>" }` (§4). |
+| `expires_at` | ISO-8601 | `pending` | `created_at + qr_confirmation_timeout`. |
+| `captured_at` | ISO-8601 | `succeeded` | When approved/auto-succeeded. |
+| `refundable` | bool | `succeeded`/`canceled` | `true` on succeeded, `false` on canceled. |
+| `cancellation_details` | object | `canceled` | `{ "party": "yoo_kassa", "reason": "general_decline" \| "expired_on_confirmation" }`. |
+
+*Internal-only (not returned):* `confirmation_data` (raw string), `refunds` (list of refund
+ids), `order_id` (extracted from `metadata.order_id`).
 
 ### State transitions
 ```
@@ -179,7 +183,7 @@ All under `/mocks/QRFirtsProvider`.
   "amount": { "value": "200.00", "currency": "RUB" },
   "confirmation": {
     "type": "qr",
-    "confirmation_data": "https://t.me/MyMockQrBot?start=2419a771000f500090001edaf29243f2"
+    "confirmation_data": "https://t.me/zc_edge_connector_bot?start=2419a771-000f-5000-9000-1edaf29243f2"
   },
   "created_at": "2026-07-02T11:10:41.802Z",
   "expires_at": "2026-07-02T11:11:01.802Z",
@@ -188,6 +192,8 @@ All under `/mocks/QRFirtsProvider`.
   "test": true
 }
 ```
+> `description` is `null` and `metadata` is `{}` when not supplied. The `start=` payload is
+> the full payment UUID (hyphens included).
 The kiosk renders `confirmation.confirmation_data` as a QR code. Here it is a **Telegram
 deep link** (§4) — scanning it opens the bot to approve/decline the payment.
 
@@ -199,6 +205,13 @@ deep link** (§4) — scanning it opens the bot to approve/decline the payment.
 ### 3.2 Get / poll payment — `GET /mocks/QRFirtsProvider/payments/{id}`
 
 Returns the current payment object. Kiosk polls (~every 2s) until terminal.
+**Auth required** (same as §3.1 — Basic / `X-Api-Key` / Bearer).
+
+Every payment object always includes: `id`, `status`, `paid`, `amount{value,currency}`,
+`created_at`, `description` (may be `null`), `metadata` (`{}` if none), `test`. Plus, by
+status: `pending` → `confirmation{type,confirmation_data}` + `expires_at`; `succeeded` →
+`captured_at` + `refundable:true`; `canceled` → `cancellation_details{party,reason}` +
+`refundable:false`.
 
 **Response `200` — succeeded:**
 ```json
@@ -260,7 +273,9 @@ Returns the current payment object. Kiosk polls (~every 2s) until terminal.
 
 ### 3.3 Create refund — `POST /mocks/QRFirtsProvider/refunds`
 
-**Headers:** `Idempotence-Key` optional, accepted but **ignored** (see §6). `X-Api-Key` required.
+**Headers:** Auth required (Basic / `X-Api-Key` / Bearer, same as §3.1). `Idempotence-Key`
+optional, accepted but **ignored** (see §6). Refunds are **full-amount only** in v1;
+`amount` is optional and defaults to the payment's full amount.
 
 **Request body**
 ```json
@@ -357,20 +372,27 @@ kiosk relies on polling.
 **Callback request (mock → kiosk)** — `POST <callback_url>` (sent to each backend):
 ```json
 {
-  "event": "payment.succeeded",              // or "payment.canceled"
+  "event": "payment.succeeded",
   "type": "notification",
   "object": {
     "id": "2419a771-000f-5000-9000-1edaf29243f2",
     "status": "succeeded",
     "paid": true,
     "amount": { "value": "200.00", "currency": "RUB" },
+    "created_at": "2026-07-02T11:10:41.802Z",
+    "captured_at": "2026-07-02T11:10:49.120Z",
+    "description": "Order #30416",
     "metadata": { "order_id": 30416 },
-    "cancellation_details": null
+    "refundable": true,
+    "test": true
   }
 }
 ```
+- **`object` is exactly the payment object from `GET /payments/{id}`** (§3.2) — so a
+  `payment.canceled` callback carries `cancellation_details` + `refundable:false` instead of
+  `captured_at`. The `refund.succeeded` callback's `object` is the refund object (§3.3).
 - `event` is `payment.succeeded` or `payment.canceled` (for both decline and timeout;
-  `object.cancellation_details.reason` disambiguates).
+  `object.cancellation_details.reason` disambiguates), or `refund.succeeded`.
 - Fire-and-forget per URL with a short timeout; delivery is best-effort (no retry/queue in
   v1). Polling remains the source of truth. Each target's failure is logged independently,
   not retried.
@@ -474,14 +496,15 @@ YooKassa-style error body:
   **derived at runtime** from `bot.get_me().username`, not an env var. QR confirmation
   timeout stored on the `qr_first_provider` config (Telegram-settable), separate from
   `delay_seconds`. Existing env vars untouched.
-- New models in `models.py`: `QRCreatePaymentRequest`, `QRPaymentObject`,
-  `QRRefundRequest`, `QRRefundObject`, `QRAmount`, status enum.
+- Request/response bodies are **plain dicts** (tolerant) — no dedicated Pydantic models;
+  responses are built by `qr_response()` / the refund dict.
 - New handlers in `mocks.py`: `handle_qr_create_payment` (builds the
   `https://t.me/<bot>?start=<id>` deep link), `handle_qr_get_payment`,
-  `handle_qr_create_refund`, plus timeout resolution and the callback pusher
-  (`notify_kiosks`, fans out to every URL).
-- Auth dependency in `main.py`: validate `X-Api-Key == QR_API_KEY` (when
-  `QR_REQUIRE_AUTH`).
+  `handle_qr_create_refund`, async resolution (`_qr_resolve_after_create`), TTL purge, the
+  callback pusher (`notify_kiosks`), and the Telegram payload mirror (`send_qr_telegram`).
+- Auth dependency in `main.py` (`require_qr_auth`): accepts HTTP Basic
+  (`base64(shopId:secretKey)`), `X-Api-Key`, or `Bearer` — secret must equal `QR_API_KEY`
+  (when `QR_REQUIRE_AUTH`).
 - New routes in `main.py` under `/mocks/QRFirtsProvider/payments` and `/refunds`.
 - **Remove** the old synchronous route `POST /mocks/QRFirtsProvider` and its handler
   `handle_qr_first_provider_request` (+ `get_next_qr_payment_id` counter). Keep the
@@ -493,9 +516,11 @@ YooKassa-style error body:
     to `TELEGRAM_ADMIN_IDS`.
   - QR service shown **distinctly** with its own emoji/label + short description in
     `/config`, `/config_all`, `/delay`, `/status`.
-  - New QR **timeout** configuration screen.
-  - New **`/callbacks`** command to view/replace/clear the kiosk callback URLs at runtime
-    (both ngrok + Hetzner), stored in `storage.kiosk_callback_urls`.
+  - QR timing commands: **`/qr_timeout`** (manual confirmation timeout →
+    `qr_confirmation_timeout`), **`/delay` → QR** (auto-resolve delay → `delay_seconds`),
+    **`/qr_ttl`** (record retention → `qr_record_ttl`, default 5 min).
+  - **`/callbacks`** command to view/replace/clear the kiosk callback URLs at runtime,
+    stored in `storage.kiosk_callback_urls`.
 - All request/response logged via existing `LogEntry` / notification path.
 - Reference (git-ignored, not deployed): `reference/yookassa-sdk-python/` — actual
   YooKassa SDK used to verify object/field/enum names.
@@ -515,9 +540,10 @@ YooKassa-style error body:
 **Resolved:** async + polling; one-stage only; pure YooKassa objects; fail vs timeout via
 `cancellation_details.reason`; push callback **and** polling both supported; **two callback
 environments** of one kiosk (local ngrok + Hetzner white IP) — either can call in, both get
-every callback; inbound auth via a **single shared `X-Api-Key`** (`QR_API_KEY`; outbound
-callbacks unauthenticated); in-memory store with **Telegram-settable retention (default
-5 min, `/qr_ttl`)**;
+every callback; inbound auth via **HTTP Basic (YooKassa `shopId:secretKey`)** plus
+`X-Api-Key` / `Bearer` fallbacks (secret = `QR_API_KEY`; outbound callbacks
+unauthenticated); in-memory store with **Telegram-settable retention (default 5 min,
+`/qr_ttl`)**;
 `confirmation_data` = **Telegram deep link** (scan → bot shows sum + Approve/Decline);
 **MANUAL** = scan-to-confirm, **AUTO_SUCCESS/AUTO_FAILURE/SEQUENCE/Delay** as usual; QR
 confirmation **timeout configurable via Telegram** (default 20s); refunds **full-only**;

@@ -129,7 +129,8 @@ GET  /mocks/QRFirtsProvider/payments/{id}    # poll status
 POST /mocks/QRFirtsProvider/refunds          # refund a succeeded payment
 ```
 
-📖 **Full kiosk integration guide: [QRREADME.md](QRREADME.md)** ·
+📖 **Kiosk integration: [QRREADME.md](QRREADME.md)** ·
+Telegram config guide: **[QRCONFIG.md](QRCONFIG.md)** ·
 design spec: [docs/QR_PAYMENT_SPEC.md](docs/QR_PAYMENT_SPEC.md)
 
 ### Configuration
