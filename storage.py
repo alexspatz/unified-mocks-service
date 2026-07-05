@@ -68,6 +68,9 @@ class InMemoryStorage:
         ]
         # Bot username for the Telegram deep link — derived at runtime from get_me().
         self.bot_username: Optional[str] = None
+        # Log channel/group for the activity + QR-payload feed. If set, the config bot
+        # posts there instead of DMing each admin. Falls back to admin DMs if empty.
+        self.log_chat_id: Optional[str] = os.getenv("TELEGRAM_LOG_CHAT_ID") or None
 
     def get_config(self, service: str) -> ServiceConfig:
         return self.configs.get(service)

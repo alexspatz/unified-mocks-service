@@ -200,22 +200,28 @@ async def notify_kiosks(body: dict):
                 print(f"❌ QR callback to {url} failed: {e}")
 
 
+def _log_targets():
+    """Where the activity/QR feed goes: the log channel if configured, else admin DMs."""
+    from telegram_bot import TELEGRAM_ADMIN_IDS
+    return [storage.log_chat_id] if storage.log_chat_id else TELEGRAM_ADMIN_IDS
+
+
 async def send_qr_telegram(title: str, payload: dict):
-    """Send the full QR event payload (as-is JSON) to the Telegram bot / admins
-    (zc-edge-connector), ALWAYS — independent of whether a kiosk callback URL is set.
-    Sent as plain text (no Markdown) so arbitrary JSON never breaks parsing."""
+    """Post the full QR event payload (as-is JSON) to the log channel (config bot),
+    ALWAYS — independent of whether a kiosk callback URL is set. Plain text so arbitrary
+    JSON never breaks parsing. Falls back to admin DMs if no log channel is set."""
     if not _bot_app:
         return
-    from telegram_bot import TELEGRAM_ADMIN_IDS
-    if not TELEGRAM_ADMIN_IDS:
+    targets = _log_targets()
+    if not targets:
         return
     import json
     text = f"{title}\n{json.dumps(payload, ensure_ascii=False, indent=2)}"
-    for admin_id in TELEGRAM_ADMIN_IDS:
+    for target in targets:
         try:
-            await _bot_app.bot.send_message(chat_id=admin_id, text=text)
+            await _bot_app.bot.send_message(chat_id=target, text=text)
         except Exception as e:
-            print(f"Error sending QR payload to {admin_id}: {e}")
+            print(f"Error sending QR payload to {target}: {e}")
 
 
 async def resolve_qr_payment(payment_id: str, status: str, reason: str = None):
@@ -817,13 +823,14 @@ async def send_manual_request_notification(service: str, request_id: str, reques
 
 
 async def send_log_notification(log: LogEntry):
-    """Send log notification to admin via Telegram"""
+    """Post a brief activity summary to the log channel (config bot), or admin DMs."""
     if not _bot_app:
         return
 
-    from telegram_bot import TELEGRAM_ADMIN_IDS, service_label
+    from telegram_bot import service_label
 
-    if not TELEGRAM_ADMIN_IDS:
+    targets = _log_targets()
+    if not targets:
         return
 
     emoji = "✅" if log.status in ["SUCCESS", "OK"] else "❌"
@@ -835,13 +842,12 @@ async def send_log_notification(log: LogEntry):
         f"Mode: `{log.mode}`"
     )
 
-    # Send to all admins
-    for admin_id in TELEGRAM_ADMIN_IDS:
+    for target in targets:
         try:
             await _bot_app.bot.send_message(
-                chat_id=admin_id,
+                chat_id=target,
                 text=text,
                 parse_mode="Markdown"
             )
         except Exception as e:
-            print(f"Error sending log notification to {admin_id}: {e}")
+            print(f"Error sending log notification to {target}: {e}")

@@ -14,9 +14,18 @@ from models import ServiceMode, ServiceConfig, SequenceConfig
 from storage import storage
 
 # Environment variables
-TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")  # legacy single-bot token (fallback)
 TELEGRAM_ADMIN_IDS = [int(id.strip()) for id in os.getenv("TELEGRAM_ADMIN_IDS", "").split(",") if id.strip()]
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
+
+# Three-entity model (all optional; falls back to the single TELEGRAM_BOT_TOKEN):
+#   - Config bot: commands + posts the activity/QR-payload feed to the log channel.
+#   - Approve bot: the QR deep link points here; DMs the tester Approve/Decline.
+#   - Log channel: receives the feed (config bot must be an admin of it).
+TELEGRAM_CONFIG_BOT_TOKEN = os.getenv("TELEGRAM_CONFIG_BOT_TOKEN") or TELEGRAM_BOT_TOKEN
+TELEGRAM_APPROVE_BOT_TOKEN = os.getenv("TELEGRAM_APPROVE_BOT_TOKEN") or TELEGRAM_CONFIG_BOT_TOKEN
+# Anyone may tap Approve/Decline (true "user emulation") vs. admins only.
+TELEGRAM_APPROVE_OPEN = os.getenv("TELEGRAM_APPROVE_OPEN", "false").lower() == "true"
 
 # Conversation states
 SELECT_SERVICE, SELECT_MODE, INPUT_SEQUENCE = range(3)
@@ -75,7 +84,7 @@ async def qr_deeplink_approve(update: Update, context: ContextTypes.DEFAULT_TYPE
     if rec["status"] != "pending":
         await update.message.reply_text(f"ℹ️ Payment already *{rec['status']}*.", parse_mode="Markdown")
         return
-    if not is_admin(update.effective_user.id):
+    if not (TELEGRAM_APPROVE_OPEN or is_admin(update.effective_user.id)):
         await update.message.reply_text("⛔ Only admins can confirm payments.")
         return
 
@@ -688,109 +697,127 @@ async def send_manual_request_notification(service: str, request_id: str, reques
     # Implementation depends on how the bot is integrated with FastAPI
 
 
-def create_bot_application() -> Application:
-    """Create and configure the bot application"""
-    if not TELEGRAM_BOT_TOKEN:
-        return None
+async def approve_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/start handler for the APPROVE bot — only the QR deep-link flow."""
+    if context.args:
+        await qr_deeplink_approve(update, context, context.args[0])
+    else:
+        await update.message.reply_text(
+            "👋 Scan a payment QR to approve or decline it here."
+        )
 
-    application = Application.builder().token(TELEGRAM_BOT_TOKEN).build()
 
-    # Command handlers
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("status", status))
-    application.add_handler(CommandHandler("status_detailed", status_detailed))
-    application.add_handler(CommandHandler("logs", logs))
-    application.add_handler(CommandHandler("help", help_command))
-
-    # Config conversation handler
+def _register_config_handlers(app: Application):
+    """Config bot: commands, config/delay menus, status/logs. Also the manual-approval
+    callback for the non-QR services."""
     from telegram.ext import MessageHandler, filters
+
+    app.add_handler(CommandHandler("start", start))
+    app.add_handler(CommandHandler("status", status))
+    app.add_handler(CommandHandler("status_detailed", status_detailed))
+    app.add_handler(CommandHandler("logs", logs))
+    app.add_handler(CommandHandler("help", help_command))
 
     conv_handler = ConversationHandler(
         entry_points=[CommandHandler("config", config_start)],
         states={
-            # Scope each step to ITS OWN buttons — without patterns these greedily
-            # match any callback while a /config conversation is active and swallow
-            # unrelated inline buttons (e.g. /delay's), which then error silently.
             SELECT_SERVICE: [CallbackQueryHandler(select_service, pattern="^(service_|cancel$)")],
             SELECT_MODE: [CallbackQueryHandler(select_mode, pattern="^(mode_|back$)")],
             INPUT_SEQUENCE: [MessageHandler(filters.TEXT & ~filters.COMMAND, input_sequence)]
         },
         fallbacks=[CommandHandler("cancel", lambda u, c: ConversationHandler.END)],
-        per_message=False,
-        per_chat=True,
-        per_user=True,
-        allow_reentry=True
+        per_message=False, per_chat=True, per_user=True, allow_reentry=True
     )
-    application.add_handler(conv_handler)
+    app.add_handler(conv_handler)
 
-    # Config all handler
-    application.add_handler(CommandHandler("config_all", config_all))
-    application.add_handler(CallbackQueryHandler(config_all_callback, pattern="^all_"))
-
-    # Delay handlers
-    application.add_handler(CommandHandler("delay", delay_command))
-    application.add_handler(CallbackQueryHandler(delay_callback, pattern="^delay_"))
-    application.add_handler(CallbackQueryHandler(setdelay_callback, pattern="^setdelay_"))
-
-    # QR async payment handlers
-    application.add_handler(CommandHandler("qr_timeout", qr_timeout_command))
-    application.add_handler(CommandHandler("qr_ttl", qr_ttl_command))
-    application.add_handler(CommandHandler("callbacks", callbacks_command))
-    application.add_handler(CallbackQueryHandler(qr_confirm_callback, pattern="^qr(ok|no)_"))
-    application.add_handler(CallbackQueryHandler(qr_timeout_callback, pattern="^qrtimeout_"))
-    application.add_handler(CallbackQueryHandler(qr_ttl_callback, pattern="^qrttl_"))
-
-    # Manual response handler
-    application.add_handler(CallbackQueryHandler(handle_manual_response, pattern="^manual_"))
-
-    return application
+    app.add_handler(CommandHandler("config_all", config_all))
+    app.add_handler(CallbackQueryHandler(config_all_callback, pattern="^all_"))
+    app.add_handler(CommandHandler("delay", delay_command))
+    app.add_handler(CallbackQueryHandler(delay_callback, pattern="^delay_"))
+    app.add_handler(CallbackQueryHandler(setdelay_callback, pattern="^setdelay_"))
+    app.add_handler(CommandHandler("qr_timeout", qr_timeout_command))
+    app.add_handler(CommandHandler("qr_ttl", qr_ttl_command))
+    app.add_handler(CommandHandler("callbacks", callbacks_command))
+    app.add_handler(CallbackQueryHandler(qr_timeout_callback, pattern="^qrtimeout_"))
+    app.add_handler(CallbackQueryHandler(qr_ttl_callback, pattern="^qrttl_"))
+    app.add_handler(CallbackQueryHandler(handle_manual_response, pattern="^manual_"))
 
 
-# Global bot application
-bot_application: Optional[Application] = None
+def _register_approve_handlers(app: Application):
+    """Approve bot: the QR deep-link start + Approve/Decline taps."""
+    app.add_handler(CommandHandler("start", approve_start))
+    app.add_handler(CallbackQueryHandler(qr_confirm_callback, pattern="^qr(ok|no)_"))
+
+
+# Global bot applications
+config_application: Optional[Application] = None
+approve_application: Optional[Application] = None
+
+
+async def _start_app(app: Application, label: str, set_username: bool = False):
+    await app.initialize()
+    await app.start()
+    if set_username:
+        try:
+            me = await app.bot.get_me()
+            storage.bot_username = me.username  # deep link points to the APPROVE bot
+            print(f"   Approve bot username: @{storage.bot_username}")
+        except Exception as e:
+            print(f"⚠️ Could not fetch approve bot username: {e}")
+    await app.updater.start_polling()
+    print(f"✅ {label} started")
 
 
 async def start_bot():
-    """Start the bot"""
-    global bot_application
+    """Start the config bot (+ separate approve bot if a distinct token is set)."""
+    global config_application, approve_application
 
-    if not TELEGRAM_BOT_TOKEN:
-        print("⚠️ TELEGRAM_BOT_TOKEN not set, bot disabled")
+    if not TELEGRAM_CONFIG_BOT_TOKEN:
+        print("⚠️ No config bot token set (TELEGRAM_CONFIG_BOT_TOKEN / TELEGRAM_BOT_TOKEN), bot disabled")
         return
-
     if not TELEGRAM_ADMIN_IDS:
         print("⚠️ TELEGRAM_ADMIN_IDS not set, bot will not work properly")
 
-    print(f"🤖 Starting Telegram bot...")
-    print(f"   Token: {TELEGRAM_BOT_TOKEN[:20]}...")
-    print(f"   Admin IDs: {TELEGRAM_ADMIN_IDS}")
+    two_bots = bool(TELEGRAM_APPROVE_BOT_TOKEN) and TELEGRAM_APPROVE_BOT_TOKEN != TELEGRAM_CONFIG_BOT_TOKEN
+    print(f"🤖 Starting Telegram bot(s)... mode={'two-bot' if two_bots else 'single-bot'}")
+    print(f"   Admin IDs: {TELEGRAM_ADMIN_IDS} | Log chat: {storage.log_chat_id or '(admin DMs)'}")
 
-    bot_application = create_bot_application()
-    await bot_application.initialize()
-    await bot_application.start()
+    config_application = Application.builder().token(TELEGRAM_CONFIG_BOT_TOKEN).build()
+    _register_config_handlers(config_application)
 
-    # Derive the bot username for QR deep links (no env var needed).
-    try:
-        me = await bot_application.bot.get_me()
-        storage.bot_username = me.username
-        print(f"   Bot username: @{storage.bot_username}")
-    except Exception as e:
-        print(f"⚠️ Could not fetch bot username: {e}")
-
-    await bot_application.updater.start_polling()
-    print("✅ Telegram bot started successfully")
+    if two_bots:
+        # Config bot: no approve handlers (those live on the approve bot).
+        await _start_app(config_application, "Config bot", set_username=False)
+        approve_application = Application.builder().token(TELEGRAM_APPROVE_BOT_TOKEN).build()
+        _register_approve_handlers(approve_application)
+        await _start_app(approve_application, "Approve bot", set_username=True)
+    else:
+        # Single-bot mode: one bot does everything (start() branches to the deep link).
+        config_application.add_handler(CallbackQueryHandler(qr_confirm_callback, pattern="^qr(ok|no)_"))
+        approve_application = config_application
+        await _start_app(config_application, "Bot (single)", set_username=True)
 
 
 async def stop_bot():
-    """Stop the bot"""
-    global bot_application
-
-    if bot_application:
-        await bot_application.updater.stop()
-        await bot_application.stop()
-        await bot_application.shutdown()
+    """Stop both bots."""
+    global config_application, approve_application
+    apps = [config_application]
+    if approve_application is not None and approve_application is not config_application:
+        apps.append(approve_application)
+    for app in apps:
+        if app:
+            try:
+                await app.updater.stop()
+                await app.stop()
+                await app.shutdown()
+            except Exception as e:
+                print(f"⚠️ Error stopping bot: {e}")
 
 
 def get_bot_application() -> Optional[Application]:
-    """Get the current bot application instance"""
-    return bot_application
+    """Config bot — used by mocks to post the activity/QR-payload feed."""
+    return config_application
+
+
+def get_approve_application() -> Optional[Application]:
+    return approve_application
