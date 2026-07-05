@@ -418,7 +418,7 @@ async def config_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("✅ All Success", callback_data="all_AUTO_SUCCESS")],
         [InlineKeyboardButton("❌ All Failure", callback_data="all_AUTO_FAILURE")],
         [InlineKeyboardButton("👤 All Manual", callback_data="all_MANUAL")],
-        [InlineKeyboardButton("❌ Cancel", callback_data="cancel")]
+        [InlineKeyboardButton("❌ Cancel", callback_data="all_cancel")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
@@ -434,7 +434,7 @@ async def config_all_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
     query = update.callback_query
     await query.answer()
 
-    if query.data == "cancel":
+    if query.data == "all_cancel":
         await query.edit_message_text("❌ Configuration cancelled")
         return
 
@@ -508,9 +508,13 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def delay_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Set delay for services"""
+    """Set delay for services. Works as the /delay command (update.message) and when
+    re-entered from the « Back button (update.callback_query, no update.message)."""
     if not is_admin(update.effective_user.id):
-        await update.message.reply_text("⛔ Access denied")
+        if update.callback_query:
+            await update.callback_query.edit_message_text("⛔ Access denied")
+        else:
+            await update.message.reply_text("⛔ Access denied")
         return
 
     keyboard = [
@@ -524,17 +528,19 @@ async def delay_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
 
-    # Show current delays
+    # Show current delays (service_label keeps qr_first_provider's underscores out of Markdown)
     configs = storage.get_all_configs()
-    delays_text = "\n".join([f"  {s.upper()}: {c.delay_seconds}s" for s, c in configs.items()])
+    delays_text = "\n".join([f"  {service_label(s)}: {c.delay_seconds}s" for s, c in configs.items()])
 
-    await update.message.reply_text(
+    text = (
         f"⏱ *Response Delay Configuration*\n\n"
         f"*Current delays:*\n{delays_text}\n\n"
-        f"Select service to configure:",
-        reply_markup=reply_markup,
-        parse_mode="Markdown"
+        f"Select service to configure:"
     )
+    if update.callback_query:
+        await update.callback_query.edit_message_text(text, reply_markup=reply_markup, parse_mode="Markdown")
+    else:
+        await update.message.reply_text(text, reply_markup=reply_markup, parse_mode="Markdown")
 
 
 async def delay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -545,6 +551,10 @@ async def delay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if query.data == "delay_cancel":
         await query.edit_message_text("❌ Delay configuration cancelled")
         return
+
+    # « Back from the duration screen -> return to the service list.
+    if query.data == "delay_back":
+        return await delay_command(update, context)
 
     # Extract service from callback
     service = query.data.replace("delay_", "")
@@ -599,10 +609,8 @@ async def setdelay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
-    if query.data == "delay_back":
-        # Go back to service selection
-        return await delay_command(update, context)
-
+    # Note: "delay_back" (« Back) is routed by delay_callback (pattern ^delay_),
+    # not here — setdelay_callback only matches ^setdelay_.
     delay = int(query.data.replace("setdelay_", ""))
     service = context.user_data.get("delay_service", "all")
 
@@ -700,8 +708,11 @@ def create_bot_application() -> Application:
     conv_handler = ConversationHandler(
         entry_points=[CommandHandler("config", config_start)],
         states={
-            SELECT_SERVICE: [CallbackQueryHandler(select_service)],
-            SELECT_MODE: [CallbackQueryHandler(select_mode)],
+            # Scope each step to ITS OWN buttons — without patterns these greedily
+            # match any callback while a /config conversation is active and swallow
+            # unrelated inline buttons (e.g. /delay's), which then error silently.
+            SELECT_SERVICE: [CallbackQueryHandler(select_service, pattern="^(service_|cancel$)")],
+            SELECT_MODE: [CallbackQueryHandler(select_mode, pattern="^(mode_|back$)")],
             INPUT_SEQUENCE: [MessageHandler(filters.TEXT & ~filters.COMMAND, input_sequence)]
         },
         fallbacks=[CommandHandler("cancel", lambda u, c: ConversationHandler.END)],
