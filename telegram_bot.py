@@ -132,6 +132,7 @@ async def qr_timeout_command(update: Update, context: ContextTypes.DEFAULT_TYPE)
         InlineKeyboardButton("10s", callback_data="qrtimeout_10"),
         InlineKeyboardButton("20s", callback_data="qrtimeout_20"),
         InlineKeyboardButton("30s", callback_data="qrtimeout_30"),
+        InlineKeyboardButton("41s", callback_data="qrtimeout_41"),
         InlineKeyboardButton("60s", callback_data="qrtimeout_60"),
     ]]
     await update.message.reply_text(
