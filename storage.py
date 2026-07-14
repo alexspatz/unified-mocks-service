@@ -68,6 +68,10 @@ class InMemoryStorage:
         ]
         # Bot username for the Telegram deep link — derived at runtime from get_me().
         self.bot_username: Optional[str] = None
+        # Host for the deep link. t.me is canonical but can be blocked/suspended on some
+        # networks; telegram.me / telegram.dog are official aliases that work the same.
+        # Change QR_DEEPLINK_HOST when t.me is unreachable (no redeploy of code needed).
+        self.deeplink_host: str = os.getenv("QR_DEEPLINK_HOST", "t.me")
         # Log channel/group for the activity + QR-payload feed. If set, the config bot
         # posts there instead of DMing each admin. Falls back to admin DMs if empty.
         self.log_chat_id: Optional[str] = os.getenv("TELEGRAM_LOG_CHAT_ID") or None

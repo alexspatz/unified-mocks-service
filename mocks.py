@@ -346,7 +346,7 @@ async def handle_qr_create_payment(body: dict) -> dict:
     expires_at = now + timedelta(seconds=timeout)
 
     bot_username = storage.bot_username or "your_bot"
-    confirmation_data = f"https://t.me/{bot_username}?start={payment_id}"
+    confirmation_data = f"https://{storage.deeplink_host}/{bot_username}?start={payment_id}"
 
     rec = {
         "id": payment_id,
