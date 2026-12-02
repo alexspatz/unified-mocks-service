@@ -45,3 +45,9 @@ Thumbs.db
 
 # Reference-only material (never committed/deployed; kept local for spec accuracy)
 reference/
+
+# Claude Code: личные настройки машины
+.claude/settings.local.json
+
+# RB gateway mocks: local SQLite task database
+data/

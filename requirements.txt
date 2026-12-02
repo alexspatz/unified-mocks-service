@@ -3,3 +3,8 @@ uvicorn[standard]==0.32.0
 pydantic==2.9.2
 python-telegram-bot==21.7
 python-dotenv==1.0.1
+# RB gateway mocks (rbst/): task database + webhook client
+sqlalchemy[asyncio]==2.0.58
+aiosqlite==0.22.1
+asyncpg==0.32.0
+httpx==0.29.0

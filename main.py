@@ -22,6 +22,7 @@ from storage import storage
 from storage import storage
 from telegram_bot import start_bot, stop_bot, get_bot_application
 import asyncio
+import rbst
 
 
 @asynccontextmanager
@@ -42,12 +43,16 @@ async def lifespan(app: FastAPI):
     else:
         print("⚠️ Bot application not available")
 
+    # RB gateway mocks: open the task database, close tasks left AWAITING by the last run
+    await rbst.startup()
+
     print("✅ Service started")
 
     yield
 
     # Shutdown
     print("🛑 Stopping Unified Mocks Service...")
+    await rbst.shutdown()
     await stop_bot()
     print("✅ Service stopped")
 
@@ -68,6 +73,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# RB gateway mocks (task model): /mocks/RBPayment/*, /mocks/RBFiscal/* — see docs/RB_GATEWAY_MOCKS.md
+app.include_router(rbst.router)
+
 
 @app.get("/")
 async def root():
@@ -82,6 +90,8 @@ async def root():
             "fiscal_receipt": "/mocks/fiscal_receipt (new format - tolerant)",
             "printer": "/mocks/printer",
             "kds": "/mocks/kds",
+            "rb_payment": "/mocks/RBPayment/api/v1/dcpayment/payment (task model: POST/GET + webhook)",
+            "rb_fiscal": "/mocks/RBFiscal/api/v1/tasks/{sell|sellReturn|print} (task model: POST/GET + webhook)",
             "config": "/mocks/config",
             "logs": "/mocks/logs"
         }

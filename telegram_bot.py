@@ -37,7 +37,7 @@ def is_admin(user_id: int) -> bool:
 
 # Display names for service keys. Keys with underscores (e.g. "qr_first_provider")
 # break legacy Telegram Markdown when interpolated as-is, so map them to safe labels.
-SERVICE_LABELS = {"qr_first_provider": "QR"}
+SERVICE_LABELS = {"qr_first_provider": "QR", "rb_payment": "RB Payment", "rb_fiscal": "RB Fiscal"}
 
 
 def service_label(service: str) -> str:
@@ -69,6 +69,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/qr\\_timeout - QR confirmation timeout\n"
         "/qr\\_ttl - QR record retention\n"
         "/callbacks - Kiosk callback URLs\n"
+        "/rb\\_callbacks - RB webhook URLs\n"
+        "/rb\\_paper - RB Fiscal paper on/off\n"
         "/logs - View recent logs\n"
         "/help - Help",
         parse_mode="Markdown"
@@ -284,6 +286,8 @@ async def config_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("🧾 Fiscal", callback_data="service_fiscal")],
         [InlineKeyboardButton("🖨 Printer", callback_data="service_printer")],
         [InlineKeyboardButton("🍽 KDS", callback_data="service_kds")],
+        [InlineKeyboardButton("🏦 RB Payment", callback_data="service_rb_payment")],
+        [InlineKeyboardButton("🧾 RB Fiscal", callback_data="service_rb_fiscal")],
         [InlineKeyboardButton("❌ Cancel", callback_data="cancel")]
     ]
     reply_markup = InlineKeyboardMarkup(keyboard)
@@ -450,7 +454,7 @@ async def config_all_callback(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     mode = query.data.replace("all_", "")
 
-    for service in ["payment", "qr_first_provider", "fiscal", "kds", "printer"]:
+    for service in ["payment", "qr_first_provider", "fiscal", "kds", "printer", "rb_payment", "rb_fiscal"]:
         config = ServiceConfig(
             mode=ServiceMode(mode),
             timeout_seconds=30,
@@ -504,10 +508,14 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/qr\\_timeout - Set QR confirmation timeout\n"
         "/qr\\_ttl - Set QR record retention (memory)\n"
         "/callbacks - View/set kiosk callback URLs\n"
+        "/rb\\_callbacks - View/set RB webhook URLs\n"
+        "/rb\\_paper - RB Fiscal success with/without paper\n"
         "/logs \\[N\\] - Show last N logs (default 10, max 50)\n"
         "/help - This help message\n\n"
         "*QR (async·SBP):* create → pending + Telegram-deep-link QR → user scans → "
         "Approve/Decline in bot (Manual), or auto-resolve; poll + push callbacks.\n\n"
+        "*RB Payment / RB Fiscal (task model):* POST → 202 pending, GET poll, signed webhook. "
+        "Manual buttons: Success / Failure / Unknown / 503 (+ Success no paper for fiscal).\n\n"
         "*Modes:*\n"
         "✅ AUTO\\_SUCCESS - Always return success\n"
         "❌ AUTO\\_FAILURE - Always return failure\n"
@@ -533,6 +541,8 @@ async def delay_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("🧾 Fiscal", callback_data="delay_fiscal")],
         [InlineKeyboardButton("🖨 Printer", callback_data="delay_printer")],
         [InlineKeyboardButton("🍽 KDS", callback_data="delay_kds")],
+        [InlineKeyboardButton("🏦 RB Payment", callback_data="delay_rb_payment")],
+        [InlineKeyboardButton("🧾 RB Fiscal", callback_data="delay_rb_fiscal")],
         [InlineKeyboardButton("🌐 All Services", callback_data="delay_all")],
         [InlineKeyboardButton("❌ Cancel", callback_data="delay_cancel")]
     ]
@@ -625,7 +635,7 @@ async def setdelay_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     service = context.user_data.get("delay_service", "all")
 
     if service == "all":
-        services = ["payment", "qr_first_provider", "fiscal", "kds", "printer"]
+        services = ["payment", "qr_first_provider", "fiscal", "kds", "printer", "rb_payment", "rb_fiscal"]
     else:
         services = [service]
 
@@ -742,6 +752,10 @@ def _register_config_handlers(app: Application):
     app.add_handler(CallbackQueryHandler(qr_timeout_callback, pattern="^qrtimeout_"))
     app.add_handler(CallbackQueryHandler(qr_ttl_callback, pattern="^qrttl_"))
     app.add_handler(CallbackQueryHandler(handle_manual_response, pattern="^manual_"))
+
+    # RB gateway mocks: /rb_callbacks, /rb_paper and the manual-outcome buttons ("rbm:" prefix).
+    from rbst.telegram import register_rb_handlers
+    register_rb_handlers(app)
 
 
 def _register_approve_handlers(app: Application):

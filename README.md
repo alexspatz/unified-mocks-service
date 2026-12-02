@@ -6,6 +6,8 @@ Unified mock service for Payment Edge, Fiscal Edge, and KDS (Kitchen Display Sys
 
 - ✅ Single FastAPI service for all mock endpoints (Payment, Fiscal, KDS, Printer)
 - 📲 **Async QR payment** mock (YooKassa-style SBP-QR) — see **[QRREADME.md](QRREADME.md)**
+- 🏦 **RB Payment / RB Fiscal** — task-model mocks of the real edge gateways (202 PENDING, polling,
+  signed webhook, idempotent POST, task database) — see **[docs/RB_GATEWAY_MOCKS.md](docs/RB_GATEWAY_MOCKS.md)**
 - 🤖 Telegram bot for configuration and monitoring
 - 🔄 Multiple operation modes: AUTO_SUCCESS, AUTO_FAILURE, MANUAL, SEQUENCE
 - 📊 Real-time logging and monitoring
@@ -133,6 +135,67 @@ POST /mocks/QRFirtsProvider/refunds          # refund a succeeded payment
 Telegram config guide: **[QRCONFIG.md](QRCONFIG.md)** ·
 design spec: [docs/QR_PAYMENT_SPEC.md](docs/QR_PAYMENT_SPEC.md)
 
+### RB Payment / RB Fiscal Mocks (task model)
+
+Mocks of the real payment and fiscal/printing gateways (`EdgePaymentController`,
+`EdgeFiscalController`) for the kiosk server that works by the task model: POST creates a task
+and answers `202 PENDING`, GET polls by key, a signed webhook carries the full result, a repeated
+POST with the same key is idempotent. Tasks live in a database (SQLite by default) and survive
+restarts. No auth, same as the real gateways.
+
+```http
+# RB Payment — key: kiosk_id + order_id
+POST /mocks/RBPayment/api/v1/dcpayment/payment?wait=N                         # {"kiosk_id","order_id","sum"}
+GET  /mocks/RBPayment/api/v1/dcpayment/payment/{kiosk_id}/{order_id}?wait=N
+
+# RB Fiscal — key: kiosk_id + operation + order_id; print key: kiosk_id + document_kind + object_id
+POST /mocks/RBFiscal/api/v1/tasks/{sell|sellReturn|print}?wait=N              # wait is required
+GET  /mocks/RBFiscal/api/v1/tasks/{sell|sellReturn}/{kiosk_id}/{order_id}?wait=N
+GET  /mocks/RBFiscal/api/v1/tasks/print/{kiosk_id}/{document_kind}/{object_id}?wait=N
+
+# Service routes
+GET  /mocks/RBPayment/status        GET /mocks/RBFiscal/status                # current mode
+GET  /mocks/RBPayment/tasks?limit=N GET /mocks/RBFiscal/tasks?limit=N         # latest tasks from the database
+```
+
+| Answer | Meaning |
+|--------|---------|
+| `200` | Task is terminal: `state` is `SUCCESS`, `FAILED` or `UNKNOWN` (payment without `wait`: current state, may be `PENDING`) |
+| `202` | Task is still `PENDING` after `wait` seconds |
+| `400` | `{"code":"VALIDATION_ERROR","detail":...}` — bad request shape (never FastAPI's 422) |
+| `404` | `{"code":"NOT_FOUND"}` — GET only |
+| `409` | `{"code":"NO_SALE",...}` — `sellReturn` without a successful `sell` of the same order |
+| `422` | `{"code":"REQUEST_MISMATCH","existing":{...}}` — same key, different sum / payload |
+| `503` | `{"code":"DB_UNAVAILABLE"}` — the `503` MANUAL button, or the database is really down |
+
+Point a kiosk at the mocks in `kiosk_config.yaml` — only the address changes, the endpoints stay
+the same as for the real gateways:
+
+```yaml
+kiosk_001:
+  POS_TERMINAL_ADDRESS: https://<mock-host>/mocks/RBPayment
+  POS_TERMINAL_ENDPOINT: /api/v1/dcpayment/payment
+  FISCAL_DEVICE_ADDRESS: https://<mock-host>/mocks/RBFiscal
+  FISCAL_DEVICE_ENDPOINT: /api/v1/tasks
+```
+
+and give the mock the kiosk server's webhook receiver and secrets (all `RB_*` variables are
+optional, see `.env.example`):
+
+```env
+RB_WEBHOOK_URLS=https://<kiosk-server>/api/v1/edge/webhook
+RB_WEBHOOK_SECRET=<EDGE_WEBHOOK_SECRET of the kiosk server>
+RB_FISCAL_WEBHOOK_SECRET=<EDGE_FISCAL_WEBHOOK_SECRET of the kiosk server, if it differs>
+```
+
+Modes are the same as for the other mocks (`/config` → **RB Payment** / **RB Fiscal**). In MANUAL
+the buttons are Success / Failure / Unknown / 503, plus **Success no paper** for `sell` and
+`sellReturn` (`document_printed: false`). `/delay` sets how long the "device" works in auto modes —
+make it longer than the kiosk's `wait` to drive the server into polling.
+
+📖 Behaviour, contract and differences from the real gateways:
+**[docs/RB_GATEWAY_MOCKS.md](docs/RB_GATEWAY_MOCKS.md)**
+
 ### Configuration
 ```http
 GET /mocks/config
@@ -153,6 +216,8 @@ GET /mocks/logs?limit=100
 - `/delay` - Set response delay for services
 - `/qr_timeout` - Set QR confirmation timeout (10/20/30/60s)
 - `/callbacks` - View/set/clear kiosk callback URLs (QR)
+- `/rb_callbacks` - View/set/clear webhook URLs of the RB mocks
+- `/rb_paper on|off` - RB Fiscal: automatic `sell`/`sellReturn` success with or without paper
 - `/logs [N]` - Show last N logs (default 10, max 50)
 - `/help` - Show help message
 
@@ -213,13 +278,28 @@ The service will automatically use the `railway.json` configuration.
 ├── storage.py           # In-memory storage
 ├── mocks.py             # Mock handlers
 ├── telegram_bot.py      # Telegram bot
+├── rbst/                # RB Payment / RB Fiscal: task-model gateway mocks
+├── tests/               # pytest suite for the RB mocks + smoke test of the old routes
 ├── requirements.txt     # Python dependencies
+├── requirements-dev.txt # + pytest
 ├── railway.json         # Railway configuration
 ├── .env.example         # Environment template
 ├── QRREADME.md          # QR payment kiosk integration guide
 ├── docs/                # Specs (incl. QR_PAYMENT_SPEC.md)
 └── README.md           # This file
 ```
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+The suite covers the RB mocks and a smoke test of the pre-existing routes. It never starts the
+Telegram bot and uses a SQLite file in a temp directory. To run the same suite against Postgres:
+`TEST_RB_DATABASE_URL=postgresql://user@host:5432/dbname pytest` (the `rb_*` tables in that
+database are dropped before every test).
 
 ## API Documentation
 
