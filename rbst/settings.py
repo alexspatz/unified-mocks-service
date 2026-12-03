@@ -80,6 +80,10 @@ class Settings:
         # /rb_paper: False превращает автоматический SUCCESS sell/sellReturn
         # в SUCCESS с document_printed: false.
         self.fiscal_paper: bool = True
+        # Лента в Telegram: столько сообщений в минуту уходит по одному на событие,
+        # сверх этого события собираются в сводку. 0: в Telegram лента не идёт.
+        # Умолчание 20: предел Telegram на сообщения бота в один чат за минуту.
+        self.feed_per_minute: int = _int("RB_FEED_PER_MINUTE", 20)
 
 
 settings = Settings()
