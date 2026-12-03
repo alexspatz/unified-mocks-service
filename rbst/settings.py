@@ -49,6 +49,13 @@ def _int(name: str, default: int) -> int:
     return value
 
 
+def _flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 def _list(name: str) -> List[str]:
     return [item.strip() for item in os.getenv(name, "").split(",") if item.strip()]
 
@@ -84,6 +91,10 @@ class Settings:
         # сверх этого события собираются в сводку. 0: в Telegram лента не идёт.
         # Умолчание 20: предел Telegram на сообщения бота в один чат за минуту.
         self.feed_per_minute: int = _int("RB_FEED_PER_MINUTE", 20)
+        # Вебхуки: общий клиент с keep-alive и потолок его соединений. Выключатель
+        # возвращает поведение реального шлюза: новое соединение на каждую попытку.
+        self.webhook_keepalive: bool = _flag("RB_WEBHOOK_KEEPALIVE", True)
+        self.webhook_max_connections: int = _int("RB_WEBHOOK_MAX_CONNECTIONS", 20) or 20
 
 
 settings = Settings()

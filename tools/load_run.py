@@ -17,6 +17,14 @@ Usage, with the interpreter that has requirements.txt installed:
     [pending_max]  RB_PENDING_MAX for the run; omitted: the service default (45)
 
 Many orders at once need many sockets: run `ulimit -n 20000` first.
+
+Optional environment:
+
+    LOAD_TUNNEL_CONN_PER_MIN=100   the webhook receiver behaves like a tunnel with a limit
+                                   on NEW connections per minute (free ngrok: about 100):
+                                   a connection above the limit is closed without an answer
+    LOAD_WEBHOOK_KEEPALIVE=0       start the service with RB_WEBHOOK_KEEPALIVE=0
+                                   (a new connection per webhook attempt, as the real gateway)
 """
 import asyncio
 import collections
@@ -40,9 +48,13 @@ PORT, HOOK = 18198, 18199
 APP = f"http://127.0.0.1:{PORT}"
 P = "/mocks/RBPayment/api/v1/dcpayment/payment"
 BUDGET, WAIT, LOOP_EXIT_REMAINING = 50, 3, 10
+TUNNEL_LIMIT = int(os.environ.get("LOAD_TUNNEL_CONN_PER_MIN", "0"))
+KEEPALIVE = os.environ.get("LOAD_WEBHOOK_KEEPALIVE", "")
 T0 = time.monotonic()
 
 hooks = []                          # (seconds since T0, order_id, state, attempt)
+hook_connections = collections.deque()   # accept times of webhook connections, last 60 s
+hook_stats = collections.Counter()       # accepted / dropped webhook connections
 created_at = {}                     # order_id -> seconds since T0
 codes = collections.Counter()       # (verb, http code or exception name)
 latency = collections.defaultdict(list)
@@ -69,6 +81,15 @@ async def read_http(reader):
 
 async def hook_conn(reader, writer):
     """Webhook receiver: answers 200 to everything, the signature is not checked."""
+    now = time.monotonic()
+    while hook_connections and hook_connections[0] < now - 60:
+        hook_connections.popleft()
+    hook_connections.append(now)        # like the tunnel: refused connections count too
+    if TUNNEL_LIMIT and len(hook_connections) > TUNNEL_LIMIT:
+        hook_stats["dropped"] += 1
+        writer.close()
+        return
+    hook_stats["accepted"] += 1
     try:
         while True:
             message = await read_http(reader)
@@ -93,6 +114,8 @@ def start_app(log):
                RB_PAYMENT_DELAY_SECONDS=DELAY)
     if PENDING_MAX:
         env["RB_PENDING_MAX"] = PENDING_MAX
+    if KEEPALIVE:
+        env["RB_WEBHOOK_KEEPALIVE"] = KEEPALIVE
     proc = subprocess.Popen([sys.executable, "-m", "uvicorn", "main:app", "--app-dir", REPO,
                              "--host", "127.0.0.1", "--port", str(PORT), "--no-access-log"],
                             cwd=WORK, env=env, stdout=log, stderr=subprocess.STDOUT)
@@ -265,6 +288,8 @@ if final_at:
 states = collections.Counter(h[2] for h in hooks)
 age = [h[0] - created_at[h[1]] for h in hooks if h[1] in created_at]
 print("webhooks received:", len(hooks), dict(states), "attempts:", dict(collections.Counter(h[3] for h in hooks)))
+print(f"webhook connections: accepted {hook_stats['accepted']}, dropped by the tunnel limit {hook_stats['dropped']}"
+      f"  (limit: {TUNNEL_LIMIT or 'none'} new per minute, keep-alive: {'off' if KEEPALIVE == '0' else 'on'})")
 if age:
     print(f"webhook age since POST, s: min {min(age):.1f}  median {statistics.median(age):.1f}  max {max(age):.1f}")
 print(f"server RSS MB: start {peak[0]:.0f}  peak {max(peak):.0f}  end {peak[-1]:.0f}")

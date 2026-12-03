@@ -13,7 +13,7 @@ from rbst.settings import register_services, settings
 
 register_services()
 
-from rbst import core, db, feed, fiscal, payment  # noqa: E402
+from rbst import core, db, feed, fiscal, payment, webhook  # noqa: E402
 from rbst.routes import router  # noqa: E402
 
 ENGINES = (payment.engine, fiscal.receipt_engine, fiscal.print_engine)
@@ -40,6 +40,7 @@ async def startup() -> None:
 
 async def shutdown() -> None:
     await core.cancel_background()
+    await webhook.close()
     feed.reset()
     for engine in ENGINES:
         engine.reset()
